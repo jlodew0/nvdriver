@@ -1,0 +1,8 @@
+ggml_cuda_init: found 1 CUDA devices (Total VRAM: 16269 MiB):
+  Device 0: Tesla P100-PCIE-16GB, compute capability 6.0, VMM: yes, VRAM: 16269 MiB
+| model                          |       size |     params | backend    | ngl |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | --: | --------------: | -------------------: |
+| qwen3moe 30B.A3B Q3_K - Medium |  13.10 GiB |    30.53 B | CUDA       |  99 |           pp512 |        485.36 ± 0.00 |
+| qwen3moe 30B.A3B Q3_K - Medium |  13.10 GiB |    30.53 B | CUDA       |  99 |           tg128 |         69.67 ± 0.00 |
+
+build: unknown (0)

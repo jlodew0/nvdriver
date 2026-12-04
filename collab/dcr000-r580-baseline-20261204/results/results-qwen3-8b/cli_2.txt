@@ -1,0 +1,33 @@
+
+
+Loading model... |-\|/-\|/-\|/-\|/ 
+
+▄▄ ▄▄
+██ ██
+██ ██  ▀▀█▄ ███▄███▄  ▀▀█▄    ▄████ ████▄ ████▄
+██ ██ ▄█▀██ ██ ██ ██ ▄█▀██    ██    ██ ██ ██ ██
+██ ██ ▀█▄██ ██ ██ ██ ▀█▄██ ██ ▀████ ████▀ ████▀
+                                    ██    ██
+                                    ▀▀    ▀▀
+
+build      : b0-unknown
+model      : models/Qwen3-8B-Q4_K_M.gguf
+ftype      : Q4_K - Medium
+modalities : text
+
+available commands:
+  /exit or Ctrl+C     stop or exit
+  /regen              regenerate the last response
+  /clear              clear the chat history
+  /read <file>        add a text file
+  /glob <pattern>     add text files using globbing pattern
+
+
+
+> The quick brown fox jumps over the lazy dog. Artificial intelligence is transforming local compute. This benchmark prompt measures prompt processing speed and token generation throughput on a Tesla P100 accelerator using the stock NVIDIA 580.178.04 driver. The model is a quantized Qwen3 model running through stock llama.cpp with full GPU offload. We measure prompt tokens per second, generation tokens per second, time to first token, power draw, temperature and memory use. The prompt is long enou ... (truncated)
+
+[ Prompt: 486.6 t/s | Generation: 0.0 t/s ]
+
+> 
+
+Exiting...

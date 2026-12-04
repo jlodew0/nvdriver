@@ -1,0 +1,5 @@
+# gpu    pwr  gtemp  mtemp 
+# Idx      W      C      C 
+    0     50     50      - 
+    0     50     48      - 
+    0    182     50      - 

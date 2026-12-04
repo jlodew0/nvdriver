@@ -1,0 +1,63 @@
+{
+  "environment": {
+    "clocks": "405 MHz, 715 MHz, 1328 MHz, 715 MHz",
+    "context": 4096,
+    "cuda_version": "13.0",
+    "driver": "580.178.04",
+    "fan_percent": "[N/A]",
+    "gen_tokens": 128,
+    "gpu": "Tesla P100-PCIE-16GB",
+    "gpu_layers": 99,    "hostname": "inference-guest",
+    "llama_src_sha": "8642541b255bfb5dc39cd351a178be09013a55d6",
+    "model": "Qwen3-4B-Q4_K_M.gguf",
+    "model_bytes": 2497280256,
+    "model_sha256": "7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5",
+    "n_runs": 5,
+    "pci_ids": "0x15F810DE, 0x118F10DE",
+    "prompt_tokens": 512,
+    "pstate": "P0",
+    "temp_idle_c": "39",
+    "uname": "Linux 7.0.0-44-generic (host name redacted)"
+  },
+  "metrics": {
+    "energy_j_per_generated_token_estimate": {
+      "mean_power_w": 46.013333333333335,
+      "note": "mean_power_w * sampler_seconds / gen_tokens per run; sampler covers the llama-bench run only"
+    },
+    "peak_memory_mib": {
+      "iqr": 0.0,
+      "max": 3101.0,
+      "median": 3101.0,
+      "min": 3101.0,
+      "n": 5
+    },
+    "peak_power_w": {
+      "iqr": 2.0,
+      "max": 50.0,
+      "median": 48.0,
+      "min": 45.0,
+      "n": 5
+    },
+    "pp_tokens_per_sec": {
+      "iqr": 0.790000000000191,
+      "max": 1052.3,
+      "median": 1049.07,
+      "min": 1048.8,
+      "n": 5
+    },
+    "tg_tokens_per_sec": {
+      "iqr": 0.06999999999999318,
+      "max": 64.47,
+      "median": 64.42,
+      "min": 64.19,
+      "n": 5
+    },
+    "ttft_ms": {
+      "iqr": 0.3599999999999568,
+      "max": 488.18,
+      "median": 488.05,
+      "min": 486.55,
+      "n": 5
+    }
+  }
+}

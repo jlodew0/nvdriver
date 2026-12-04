@@ -1,0 +1,20 @@
+{
+  "gpu": "Tesla P100-PCIE-16GB",  "pci_ids": "0x15F810DE, 0x118F10DE",
+  "driver": "580.178.04",
+  "cuda_version": "13.0",
+  "model": "Qwen3-8B-Q4_K_M.gguf",
+  "model_sha256": "d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785",
+  "model_bytes": 5027783488,
+  "prompt_tokens": 512,
+  "gen_tokens": 128,
+  "context": 4096,
+  "gpu_layers": 99,
+  "clocks": "405 MHz, 715 MHz, 1328 MHz, 715 MHz",
+  "fan_percent": "[N/A]",
+  "pstate": "P0",
+  "temp_idle_c": "37",
+  "llama_src_sha": "8642541b255bfb5dc39cd351a178be09013a55d6",
+  "hostname": "inference-guest",
+  "uname": "Linux 7.0.0-44-generic (host name redacted)",
+  "n_runs": 5
+}

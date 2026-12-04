@@ -1,0 +1,11 @@
+{
+  "run": 1,
+  "prompt_tokens": 512,
+  "gen_tokens": 128,
+  "pp_tokens_per_sec": 485.44,
+  "tg_tokens_per_sec": 69.31,
+  "ttft_ms": 1054.71,
+  "cli_prompt_tokens_per_sec": 373.6,
+  "peak_power_w": 46,
+  "peak_memory_mib": 14013
+}
