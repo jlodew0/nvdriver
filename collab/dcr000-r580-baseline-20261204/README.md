@@ -73,6 +73,14 @@ differs from the two revisions dcr000 has referenced for P100 boards
 (86.00.41.00.06 and 86.00.4d.00.01); this board is a third distinct
 revision, which may be relevant to the VBIOS survey.
 
+**Photographic evidence**: `hardware/GALLERY.md` in this package holds
+a captioned gallery derived from the operator's archived disassembly
+photographs (board overviews plus identification close-ups cropped from
+the recorded marking regions). GPS and all EXIF metadata were stripped;
+label/sticker views that show serials or barcodes are withheld, with
+their identified contents preserved as text. The gallery is subject to
+the operator's approval gates before publication.
+
 ## 2. R580 benchmark: method
 
 - Stock upstream llama.cpp at `8642541b255bfb5dc39cd351a178be09013a55d6`,
@@ -232,6 +240,9 @@ The package lives entirely in the dedicated top-level directory
   isolated-NVML override, memory sampler, TTFT derivation).
 - `results/` — sanitized results copy (README + per-model raw
   artifacts).
+- `hardware/GALLERY.md` + `hardware/img/` — the photographic evidence
+  gallery described in section 1 (EXIF-stripped derivatives;
+  serial/barcode-bearing views withheld).
 
 The public branch consists of the official upstream master base plus
 exactly this directory. Nothing else is carried over from the internal
