@@ -295,7 +295,7 @@ static void test_limits_only_mirror_does_not_suppress_invalidation(void)
     nv_rs_hwmon_unregister_dev(&mock_dev);
 }
 
-#ifdef NV_RS_HAVE_HWMON_OPS_READ_STRING
+#if NV_RS_HAVE_HWMON_OPS_READ_STRING
 static void test_temp1_label_selection(void)
 {
     struct pci_dev mock_pci;
@@ -706,7 +706,7 @@ int main(void)
     test_stale_and_dormant_channels_never_serve_beyond_the_bound();
     test_unregister_drain_skips_poll_and_keeps_gpu_id();
     test_removal_during_failing_poll_returns_enodata();
-#ifdef NV_RS_HAVE_HWMON_OPS_READ_STRING
+#if NV_RS_HAVE_HWMON_OPS_READ_STRING
     test_temp1_label_selection();
 #endif
 #else
