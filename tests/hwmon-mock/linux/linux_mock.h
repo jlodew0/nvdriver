@@ -26,6 +26,8 @@ typedef unsigned short umode_t;
 #define CONFIG_HWMON 1
 #endif
 #define IS_ENABLED(config) (config)
+/* The mock models a modern (5.19+) kernel: read_string + labels exist. */
+#define NV_RS_HAVE_HWMON_OPS_READ_STRING 1
 
 #define HZ 1000
 static unsigned long mock_jiffies;

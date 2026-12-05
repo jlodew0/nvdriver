@@ -131,6 +131,7 @@ static u32 nv_rs_hwmon_gpu_id(struct pci_dev *pdev)
  * "PH400 live TSENSE", so that exact label is published only for that board;
  * every other board gets the honest generic label. The label is a static
  * literal: no allocation, no lifetime. */
+#if IS_ENABLED(CONFIG_HWMON) && defined(NV_RS_HAVE_HWMON_OPS_READ_STRING)
 static const char *nv_rs_hwmon_label_for(u16 vendor, u16 device)
 {
     if (vendor == PCI_VENDOR_ID_NVIDIA && device == 0x15f8)
@@ -145,6 +146,7 @@ static const char *nv_rs_hwmon_label(struct device *dev)
                                      to_pci_dev(dev)->device);
     return "nvdriver live TSENSE";
 }
+#endif /* CONFIG_HWMON && NV_RS_HAVE_HWMON_OPS_READ_STRING */
 
 static void nv_rs_hwmon_apply_sample(struct nv_rs_hwmon_slot *slot,
                                      const struct nv_rs_hwmon_sample *s)
@@ -340,7 +342,11 @@ static umode_t nv_rs_hwmon_is_visible(const void *drvdata,
     switch (type) {
     case hwmon_temp:
         if (attr == hwmon_temp_input || attr == hwmon_temp_max ||
-            attr == hwmon_temp_crit || attr == hwmon_temp_label)
+            attr == hwmon_temp_crit
+#ifdef NV_RS_HAVE_HWMON_OPS_READ_STRING
+            || attr == hwmon_temp_label
+#endif
+            )
             return 0444;
         return 0;
     case hwmon_power:
@@ -481,6 +487,7 @@ static int nv_rs_hwmon_read(struct device *dev,
     }
 }
 
+#ifdef NV_RS_HAVE_HWMON_OPS_READ_STRING
 static int nv_rs_hwmon_read_string(struct device *dev,
                                    enum hwmon_sensor_types type,
                                    u32 attr,
@@ -495,10 +502,15 @@ static int nv_rs_hwmon_read_string(struct device *dev,
     *str = slot->label;
     return 0;
 }
+#endif /* NV_RS_HAVE_HWMON_OPS_READ_STRING */
 
 static const struct hwmon_channel_info *nv_rs_hwmon_info[] = {
+#ifdef NV_RS_HAVE_HWMON_OPS_READ_STRING
     HWMON_CHANNEL_INFO(temp, HWMON_T_INPUT | HWMON_T_MAX | HWMON_T_CRIT |
                               HWMON_T_LABEL),
+#else
+    HWMON_CHANNEL_INFO(temp, HWMON_T_INPUT | HWMON_T_MAX | HWMON_T_CRIT),
+#endif
     HWMON_CHANNEL_INFO(power, HWMON_P_AVERAGE | HWMON_P_CAP),
     HWMON_CHANNEL_INFO(in, HWMON_I_INPUT),
     NULL,
@@ -507,7 +519,9 @@ static const struct hwmon_channel_info *nv_rs_hwmon_info[] = {
 static const struct hwmon_ops nv_rs_hwmon_ops = {
     .is_visible = nv_rs_hwmon_is_visible,
     .read = nv_rs_hwmon_read,
+#ifdef NV_RS_HAVE_HWMON_OPS_READ_STRING
     .read_string = nv_rs_hwmon_read_string,
+#endif
 };
 
 static const struct hwmon_chip_info nv_rs_hwmon_chip_info = {
@@ -644,7 +658,9 @@ int nv_rs_hwmon_register_dev(struct device *dev, u32 gpu_id)
     slot->mirror_seq = 0;
     slot->gpu_id = gpu_id;
     slot->dev = dev;
+#if defined(NV_RS_HAVE_HWMON_OPS_READ_STRING)
     slot->label = nv_rs_hwmon_label(dev);
+#endif
     /* Start with valid_mask = 0 (-ENODATA for every sensor) until live telemetry
      * arrives; never publish fabricated placeholder readings (#141). */
     slot->has_poll = false;
