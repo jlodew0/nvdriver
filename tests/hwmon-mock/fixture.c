@@ -705,7 +705,6 @@ int main(void)
     test_unregister_drain_skips_poll_and_keeps_gpu_id();
     test_removal_during_failing_poll_returns_enodata();
     test_temp1_label_selection();
-#endif
 #else
     test_disabled_hwmon_stubs();
 #endif
