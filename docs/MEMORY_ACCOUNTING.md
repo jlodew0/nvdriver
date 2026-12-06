@@ -57,9 +57,9 @@ kernel-side pool was ~11 MiB (llama.cpp-class workload).
 `legacy_vram_window(vram_bytes)` (`src/nvidia/src/mmu/vram.rs`)
 reserves, for boards >= 512 MiB:
 
-- `min(total / 8, 512 MiB)` at the top, plus a 48 MiB top guard,
-  hosting the downward internal allocator (page tables, dummy page,
-  runlists);
+- `min(total / 8, 512 MiB)` at the top, **including** a 48 MiB top
+  guard inside that window, hosting the downward internal allocator
+  (page tables, dummy page, runlists);
 - the RM user video heap ends at `video_last` (below the reserved
   region), which is what NVML reports as reserved.
 
