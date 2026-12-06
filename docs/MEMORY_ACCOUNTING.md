@@ -10,14 +10,15 @@ pools, never a hardware reservation or protection mechanism.
 
 ## Terminology
 
-- **Physical capacity** — the board's real framebuffer size, reported
-  as NVML `memory.total`. Identical under the stock driver and
-  `nvidia_rs` on the same board, **unless an effective
-  `vram_limit_mb` / `vram_limit_mb_map` clamp is configured**: the
-  clamp caps the reported totals (`RAM_SIZE` is published from the
-  effective capped size on both the GSP and legacy paths), so the
-  reported `memory.total` can legitimately sit below the physical
-  capacity. The comparisons below assume no such clamp.
+- **Physical capacity** — the board's installed framebuffer size,
+  reported as NVML `memory.total`. Identical under the stock driver
+  and `nvidia_rs` on the same board, **unless an effective
+  `vram_limit_mb` / `vram_limit_mb_map` clamp is configured** or the
+  board runs with ECC enabled: the clamp caps the reported totals
+  (`RAM_SIZE` is published from the effective capped size on both the
+  GSP and legacy paths), and ECC can make NVML report below the
+  installed capacity as well. The comparisons below assume neither
+  applies.
 - **Driver reservations** — memory the driver keeps for itself
   (page tables, dummy pages, runlists, GSP-RM bookkeeping, the
   kernel-side pool). Reported as NVML `memory.reserved`.
@@ -55,7 +56,8 @@ kernel-side pool was ~11 MiB (llama.cpp-class workload).
 ## Legacy pre-GSP path (e.g. Tesla P100, GP100)
 
 `legacy_vram_window(vram_bytes)` (`src/nvidia/src/mmu/vram.rs`)
-reserves, for boards >= 512 MiB:
+applies to Maxwell and Pascal boards and reserves, for boards
+>= 512 MiB:
 
 - `min(total / 8, 512 MiB)` at the top, **including** a 48 MiB top
   guard inside that window, hosting the downward internal allocator
@@ -76,6 +78,11 @@ the same purpose.
 
 Small `vram_limit_mb` / `vram_limit_mb_map` clamps scale the reserved
 region proportionally inside the clamped limit; they never enlarge it.
+
+Volta (GV100) uses a separate window, `gv100_vram_window`: a fixed
+512 MiB reservation (with a 48 MiB top guard inside it) regardless of
+board size, so the Maxwell/Pascal formula above must not be applied
+to GV100 boards.
 
 ## Practical implications
 
