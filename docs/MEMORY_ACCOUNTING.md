@@ -12,13 +12,19 @@ pools, never a hardware reservation or protection mechanism.
 
 - **Physical capacity** — the board's real framebuffer size, reported
   as NVML `memory.total`. Identical under the stock driver and
-  `nvidia_rs` on the same board.
+  `nvidia_rs` on the same board, **unless an effective
+  `vram_limit_mb` / `vram_limit_mb_map` clamp is configured**: the
+  clamp caps the reported totals (`RAM_SIZE` is published from the
+  effective capped size on both the GSP and legacy paths), so the
+  reported `memory.total` can legitimately sit below the physical
+  capacity. The comparisons below assume no such clamp.
 - **Driver reservations** — memory the driver keeps for itself
   (page tables, dummy pages, runlists, GSP-RM bookkeeping, the
   kernel-side pool). Reported as NVML `memory.reserved`.
 - **Application-visible memory** — what CUDA reports as
   `totalGlobalMem` / `cudaMemGetInfo().total`. This equals
-  `memory.total - memory.reserved` under both drivers.
+  `memory.total - memory.reserved` under both drivers, again for the
+  reported (possibly clamped) totals.
 
 ## GSP-RM path (e.g. RTX A400, GA107)
 
@@ -79,5 +85,6 @@ region proportionally inside the clamped limit; they never enlarge it.
 - The legacy P100 window is a fixed architectural reserve, the GSP
   carve is heap-proportional; both are driver-internal accounting.
 - Operators comparing stock and `nvidia_rs` should compare
-  `memory.total` (must match) and treat the `memory.reserved` delta
-  as the accounting difference documented above.
+  `memory.total` (which matches when no effective VRAM clamp is
+  configured) and treat the `memory.reserved` delta as the
+  accounting difference documented above.
