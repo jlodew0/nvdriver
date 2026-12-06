@@ -49,13 +49,6 @@ ifeq ($(shell grep -Eq 'MODULE_INFO\(import_ns,[[:space:]]*ns\)' $(NV_RS_MODULE_
 ccflags-y += -DNV_RS_HAVE_MODULE_IMPORT_NS_STR
 endif
 
-# struct hwmon_ops gained read_string (temp1_label etc.) in 5.19; before that
-# the temp channel has no label and hwmon_adapter.c compiles it out.
-NV_RS_HWMON_H := $(srctree)/include/linux/hwmon.h
-ifeq ($(shell grep -qs 'read_string' $(NV_RS_HWMON_H) && echo y),y)
-ccflags-y += -DNV_RS_HAVE_HWMON_OPS_READ_STRING
-endif
-
 NV_RS_HRTIMER_H := $(srctree)/include/linux/hrtimer.h
 ifeq ($(shell grep -q 'hrtimer_setup' $(NV_RS_HRTIMER_H) 2>/dev/null && echo y),y)
 ccflags-y += -DNV_RS_HAVE_HRTIMER_SETUP

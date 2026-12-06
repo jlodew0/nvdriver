@@ -295,7 +295,6 @@ static void test_limits_only_mirror_does_not_suppress_invalidation(void)
     nv_rs_hwmon_unregister_dev(&mock_dev);
 }
 
-#if NV_RS_HAVE_HWMON_OPS_READ_STRING
 static void test_temp1_label_selection(void)
 {
     struct pci_dev mock_pci;
@@ -335,7 +334,6 @@ static void test_temp1_label_selection(void)
     CHECK(rc == -EOPNOTSUPP, "read_string refuses non-temperature types");
     nv_rs_hwmon_unregister_dev(&mock_dev);
 }
-#endif /* NV_RS_HAVE_HWMON_OPS_READ_STRING */
 
 static void test_temperature_age_is_independent_of_other_telemetry(void)
 {
@@ -706,7 +704,6 @@ int main(void)
     test_stale_and_dormant_channels_never_serve_beyond_the_bound();
     test_unregister_drain_skips_poll_and_keeps_gpu_id();
     test_removal_during_failing_poll_returns_enodata();
-#if NV_RS_HAVE_HWMON_OPS_READ_STRING
     test_temp1_label_selection();
 #endif
 #else

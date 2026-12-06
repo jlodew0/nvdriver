@@ -26,12 +26,6 @@ typedef unsigned short umode_t;
 #define CONFIG_HWMON 1
 #endif
 #define IS_ENABLED(config) (config)
-/* The mock models a modern (5.19+) kernel by default; compile with
- * -DNV_RS_HAVE_HWMON_OPS_READ_STRING=0 to model the pre-5.19 layout
- * (read_string and the label channel are compiled out). */
-#ifndef NV_RS_HAVE_HWMON_OPS_READ_STRING
-#define NV_RS_HAVE_HWMON_OPS_READ_STRING 1
-#endif
 
 #define HZ 1000
 static unsigned long mock_jiffies;
@@ -103,7 +97,9 @@ enum hwmon_sensor_types {
 #define HWMON_T_INPUT BIT(0)
 #define HWMON_T_MAX BIT(1)
 #define HWMON_T_CRIT BIT(2)
-#define HWMON_T_LABEL BIT(3)
+/* Mirrors the kernel derivation: the label config bit is the label
+ * attribute's bit position. */
+#define HWMON_T_LABEL BIT(hwmon_temp_label)
 #define HWMON_P_AVERAGE BIT(0)
 #define HWMON_P_CAP BIT(1)
 #define HWMON_I_INPUT BIT(0)
