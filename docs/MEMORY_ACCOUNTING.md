@@ -1,8 +1,8 @@
 # VRAM memory accounting
 
 How `nvidia_rs` accounts for video memory differs between the GSP-RM
-(Ampere/Ada and newer) and legacy pre-GSP (Maxwell/Pascal/Volta)
-paths. This document explains the three numbers operators see, where
+(Turing/Ampere/Ada and newer) and legacy pre-GSP
+(Maxwell/Pascal/Volta) paths. This document explains the three numbers operators see, where
 they come from, and why reserved amounts differ from the stock NVIDIA
 driver. No mechanism below changes physical VRAM: every reservation is
 driver-internal accounting for page tables, runlists and kernel-side
@@ -82,7 +82,9 @@ region proportionally inside the clamped limit; they never enlarge it.
 Volta (GV100) uses a separate window, `gv100_vram_window`: a fixed
 512 MiB reservation (with a 48 MiB top guard inside it) regardless of
 board size, so the Maxwell/Pascal formula above must not be applied
-to GV100 boards.
+to GV100 boards. Below a 1 GiB effective `vram_limit_mb` clamp the
+GV100 window scales proportionally (a 512 MiB effective limit
+reserves 160 MiB) instead of the fixed 512 MiB.
 
 ## Practical implications
 
