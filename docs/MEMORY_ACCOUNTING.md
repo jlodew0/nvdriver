@@ -10,15 +10,17 @@ pools, never a hardware reservation or protection mechanism.
 
 ## Terminology
 
-- **Physical capacity** — the board's installed framebuffer size,
-  reported as NVML `memory.total`. Identical under the stock driver
-  and `nvidia_rs` on the same board, **unless an effective
-  `vram_limit_mb` / `vram_limit_mb_map` clamp is configured** or the
-  board runs with ECC enabled: the clamp caps the reported totals
-  (`RAM_SIZE` is published from the effective capped size on both the
-  GSP and legacy paths), and ECC can make NVML report below the
-  installed capacity as well. The comparisons below assume neither
-  applies.
+- **Physical capacity** — the board's installed framebuffer size
+  (e.g. 4 GiB on the RTX A400). NVML `memory.total` is the
+  *reported available* capacity and may sit slightly below the
+  installed size (4094 MiB on the A400). It is identical under the
+  stock driver and `nvidia_rs` on the same board, **unless an
+  effective `vram_limit_mb` / `vram_limit_mb_map` clamp is
+  configured** or the board runs with ECC enabled: the clamp caps the
+  reported totals (`RAM_SIZE` is published from the effective capped
+  size on both the GSP and legacy paths), and ECC can make NVML
+  report below the installed capacity as well. The comparisons below
+  assume neither applies.
 - **Driver reservations** — memory the driver keeps for itself
   (page tables, dummy pages, runlists, GSP-RM bookkeeping, the
   kernel-side pool). Reported as NVML `memory.reserved`.
