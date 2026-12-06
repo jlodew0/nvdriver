@@ -65,7 +65,7 @@ applies to Maxwell and Pascal boards and reserves, for boards
   guard inside that window, hosting the downward internal allocator
   (page tables, dummy page, runlists);
 - the RM user video heap ends at `video_last` (below the reserved
-  region), which is what NVML reports as reserved.
+  region); NVML reports the reserved window size correspondingly.
 
 On the 16 GiB Tesla P100 this is a fixed 512 MiB window (16 GiB / 8
 is clamped to 512 MiB). The stock driver's RM reserves 115 MiB for
