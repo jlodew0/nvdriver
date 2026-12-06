@@ -649,7 +649,6 @@ int nv_rs_hwmon_register_dev(struct device *dev, u32 gpu_id)
     slot->gpu_id = gpu_id;
     slot->dev = dev;
     slot->label = nv_rs_hwmon_label(dev);
-#endif
     /* Start with valid_mask = 0 (-ENODATA for every sensor) until live telemetry
      * arrives; never publish fabricated placeholder readings (#141). */
     slot->has_poll = false;
