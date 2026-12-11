@@ -132,7 +132,8 @@ THERM_REQUIRED_SLOTS = {
 }
 
 VERSION_RE = re.compile(
-    rb"Version (86\.00\.[0-9A-Fa-f]{2}\.[0-9A-Fa-f]{2}\.[0-9A-Fa-f]{2})(?![0-9A-Fa-f.])")
+    rb"Version (86\.00\.[0-9A-Fa-f]{2}\.[0-9A-Fa-f]{2}\.[0-9A-Fa-f]{2})"
+    rb"(?=[ \t\r\n\0]|$)")
 
 PROVEN_FIELDS = [
     {"record": "PMGR #5 (0x2a)",

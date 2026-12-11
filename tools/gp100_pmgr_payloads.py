@@ -310,7 +310,7 @@ def emit_i2c_devices(vb: Vbios) -> bytes:
 def _voltage_max(rom: bytes, table: int) -> int:
     """Return the device-0 maximum voltage from a validated voltage table."""
     header, stride, count = rd_u8(rom, table + 1), rd_u8(rom, table + 2), rd_u8(rom, table + 3)
-    if count < 1 or stride < 16:
+    if header < 4 or count < 1 or stride < 16:
         raise PayloadError("unsupported voltage table")
     row = table + header
     if row + 16 > len(rom) or table + header + count * stride > len(rom):

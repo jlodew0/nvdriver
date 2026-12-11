@@ -98,7 +98,8 @@ exact match, and `2` on refused/invalid input.
 
 `build`/`compare` succeed only when all of these hold:
 
-1. Exactly one `Version 86.00.XX.XX.XX` string is present.
+1. Exactly one `Version 86.00.XX.XX.XX` token is present, followed by
+   whitespace, NUL or end-of-file; suffix characters are refused.
 2. The version is one of the three supported versions.
 3. The image SHA256 is one of the validated reference dumps, unless
    `--accept-unverified-image` is passed explicitly.
@@ -279,9 +280,9 @@ every reference record hash. Without the variables, the reference tests skip.
 
 Current local evidence for this fix branch: the package suite is 54 tests,
 53 pass and 1 skip with all three reference dumps; without reference dumps 47
-pass and 7 skip. The existing PMGR+THERM suites are 20 tests total, 17 pass and
-3 skip. Combined full run: 70 pass and 4 skip out of 74 tests; combined envless:
-64 pass and 10 skip. The original 29-test package suite still passes 29/29 with
+pass and 7 skip. The existing PMGR+THERM suites are 21 tests total, 18 pass and
+3 skip. Combined full run: 71 pass and 4 skip out of 75 tests; combined envless:
+65 pass and 10 skip. The original 29-test package suite still passes 29/29 with
 the reference dumps. The repository-only distribution-text checks remain
 separate.
 

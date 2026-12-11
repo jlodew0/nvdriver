@@ -215,6 +215,13 @@ class Gp100PmgrPayloadTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 2)
         self.assertIn("voltage table", proc.stderr)
 
+    def test_voltage_helper_rejects_zero_header(self):
+        import tools.gp100_pmgr_payloads as P
+        rom = bytearray(synthetic_vbios())
+        rom[0x481] = 0  # voltage header size
+        with self.assertRaises(P.PayloadError):
+            P._voltage_max(bytes(rom), 0x480)
+
     def test_surface_signature_is_unique_at_the_group_base(self):
         out = self.dir / "out"
         self.assertEqual(run("build", "--vbios", self.rom, "--out", out).returncode, 0)

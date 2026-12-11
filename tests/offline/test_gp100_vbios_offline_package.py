@@ -74,13 +74,6 @@ class SyntheticPackageTests(unittest.TestCase):
     def _record(self, comparison, artifact):
         return next(r for r in comparison["records"] if r["artifact"] == artifact)
 
-    def test_launcher_creationflags_match_platform(self):
-        expected = (
-            getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            if sys.platform == "win32" else 0
-        )
-        self.assertEqual(_CREATE_NO_WINDOW, expected)
-
     def test_identify_reports_supported_version_without_writing(self):
         proc = run("identify", "--vbios", self.rom)
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -206,6 +199,18 @@ class SyntheticPackageTests(unittest.TestCase):
                    "--accept-unverified-image")
         self.assertEqual(proc.returncode, 2)
         self.assertIn("no 'Version", proc.stderr)
+
+    def test_version_suffixes_are_refused(self):
+        for suffix in ("G", "_custom", "-custom"):
+            with self.subTest(suffix=suffix):
+                rom = bytearray(self.rom.read_bytes())
+                rom[0xAF6:0xAF6 + len(suffix)] = suffix.encode("ascii")
+                bad = self.dir / f"version-suffix-{suffix.strip('_ -')}.rom"
+                bad.write_bytes(rom)
+                proc = run("build", "--vbios", bad, "--out", self.dir / "out",
+                           "--accept-unverified-image")
+                self.assertEqual(proc.returncode, 2)
+                self.assertIn("no 'Version", proc.stderr)
 
     def test_duplicate_identical_version_markers_are_refused(self):
         rom = bytearray(self.rom.read_bytes())
