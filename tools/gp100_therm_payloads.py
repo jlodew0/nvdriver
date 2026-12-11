@@ -21,7 +21,8 @@ import json
 import sys
 from pathlib import Path
 
-from gp100_pmgr_payloads import PayloadError, Vbios, open_vbios, rd_u16, rd_u32, sha256
+from gp100_pmgr_payloads import (
+    PayloadError, Vbios, open_vbios, protect_output_paths, rd_u16, rd_u32, sha256)
 
 DEVICE_SLOT_STRIDE = 0x20
 DEVICE_HEADER_BYTES = 0x10
@@ -236,6 +237,10 @@ def cmd_build(args) -> int:
     vb = open_vbios(rom, args.image_base, args.legacy_size, args.extended_start)
     blobs = build(vb)
     out = Path(args.out)
+    protect_output_paths(
+        out,
+        [f"therm-{cid:02x}.bin" for cid in sorted(blobs)] + ["manifest.json"],
+        Path(args.rom))
     out.mkdir(parents=True, exist_ok=True)
     for cid, blob in sorted(blobs.items()):
         (out / f"therm-{cid:02x}.bin").write_bytes(blob)

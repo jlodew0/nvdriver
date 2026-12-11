@@ -115,8 +115,8 @@ reference fingerprint.
 
 Exit status:
 
-- `0`: every supplied member is present, the expected length and byte-for-byte
-  identical.
+- `0`: every selected record is present and byte-for-byte identical. With
+  `--policy`, `pmgr-29.bin` is selected and therefore required for status 0.
 - `1`: the comparison completed, but at least one member is different, missing
   or has the wrong length.
 - `2`: invalid command input, unsupported version, a bad/unreadable manifest,

@@ -42,10 +42,13 @@ written by it. The only inputs are a VBIOS path chosen by the caller.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 # Keep this tool importable both as a script and as tools.<module>.
@@ -359,7 +362,10 @@ def _record_entry(family: str, cid: int, blob: bytes, ref: dict | None) -> dict:
             "byte1": blob[1],
             "class": blob[2],
             "slots": blob[4],
-            "mask_hex": blob[8:12].hex(),
+            "mask_hex": (
+                blob[8:8 + (therm.CHANNEL_SLOTS + 7) // 8].hex()
+                if cid == 0x23 else blob[8:12].hex()
+            ),
         }
         provenance = therm.PROVENANCE[cid]
     expected = ref["records"].get(filename) if ref else None
@@ -508,30 +514,100 @@ def build_records(rom: bytes, *, filename: str = "<memory>",
     return report, artifacts
 
 
-def _prepare_out(out: Path, artifacts: dict[str, bytes], force: bool) -> None:
-    if out.exists():
-        if not out.is_dir():
-            raise PackageError(f"output path is not a directory: {out}")
-        entries = list(out.iterdir())
+def _validate_out(out: Path, artifacts: dict[str, bytes], force: bool) -> list[Path]:
+    if not out.exists():
+        return []
+    if not out.is_dir():
+        raise PackageError(f"output path is not a directory: {out}")
+    entries = list(out.iterdir())
+    if not entries:
+        return entries
+    allowed = set(artifacts) | {"report.json"}
+    unknown = sorted(p.name for p in entries if p.name not in allowed)
+    if unknown:
+        raise PackageError(
+            "output directory contains unrelated entries; refusing to "
+            "touch them: " + ", ".join(unknown))
+    if not force:
+        raise PackageError(
+            "output directory is not empty; pass --force to replace "
+            "package artifacts")
+    unsafe = sorted(p.name for p in entries if not p.is_file())
+    if unsafe:
+        raise PackageError(
+            "output directory contains entries that cannot be replaced "
+            "safely: " + ", ".join(unsafe))
+    return entries
+
+
+def _restore_backup(out: Path, backup: Path, moved: list[str]) -> list[str]:
+    failures: list[str] = []
+    for name in moved:
+        try:
+            os.replace(backup / name, out / name)
+        except OSError as exc:
+            failures.append(f"{name}: {exc}")
+    return failures
+
+
+def _install_package(out: Path, artifacts: dict[str, bytes], report: dict,
+                     force: bool) -> None:
+    """Stage a complete package, then install it with rollback on failure."""
+    entries = _validate_out(out, artifacts, force)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix=".gp100-stage-", dir=out.parent))
+    backup: Path | None = None
+    moved: list[str] = []
+    installed: list[str] = []
+    try:
+        try:
+            for name, data in sorted(artifacts.items()):
+                (stage / name).write_bytes(data)
+            _write_report(stage, report)
+        except OSError as exc:
+            raise PackageError(f"cannot stage package output: {exc}") from exc
+
         if entries:
-            allowed = set(artifacts) | {"report.json"}
-            unknown = sorted(p.name for p in entries if p.name not in allowed)
-            if unknown:
+            backup = Path(tempfile.mkdtemp(prefix=".gp100-backup-", dir=out.parent))
+            try:
+                for path in entries:
+                    os.replace(path, backup / path.name)
+                    moved.append(path.name)
+            except OSError as exc:
+                failures = _restore_backup(out, backup, moved)
+                if failures:
+                    raise PackageError(
+                        "cannot back up prior package: "
+                        f"{exc}; could not restore: {'; '.join(failures)}; "
+                        f"backup retained at {backup}") from exc
+                shutil.rmtree(backup, ignore_errors=True)
+                raise PackageError(f"cannot back up prior package: {exc}") from exc
+
+        try:
+            out.mkdir(parents=True, exist_ok=True)
+            for name in sorted(artifacts) + ["report.json"]:
+                os.replace(stage / name, out / name)
+                installed.append(name)
+        except OSError as exc:
+            for name in installed:
+                try:
+                    (out / name).unlink()
+                except OSError:
+                    pass
+            failures = _restore_backup(out, backup, moved) if backup else []
+            if failures:
                 raise PackageError(
-                    "output directory contains unrelated entries; refusing to "
-                    "touch them: " + ", ".join(unknown))
-            if not force:
-                raise PackageError(
-                    "output directory is not empty; pass --force to replace "
-                    "package artifacts")
-            unsafe = sorted(p.name for p in entries if not p.is_file())
-            if unsafe:
-                raise PackageError(
-                    "output directory contains entries that cannot be replaced "
-                    "safely: " + ", ".join(unsafe))
-            for p in entries:
-                p.unlink()
-    out.mkdir(parents=True, exist_ok=True)
+                    "cannot install package output: "
+                    f"{exc}; could not restore: {'; '.join(failures)}; "
+                    f"backup retained at {backup}") from exc
+            if backup is not None:
+                shutil.rmtree(backup, ignore_errors=True)
+            raise PackageError(f"cannot install package output: {exc}") from exc
+
+        if backup is not None:
+            shutil.rmtree(backup, ignore_errors=True)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
 
 
 def _write_report(out: Path, report: dict) -> None:
@@ -597,6 +673,15 @@ def _protect_build_paths(out: Path, artifacts: dict[str, bytes],
                 f"({rom_path})")
 
 
+def _reject_duplicate_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise PackageError(f"duplicate JSON key {key!r}")
+        result[key] = value
+    return result
+
+
 def _parse_int(value, field: str) -> int:
     if isinstance(value, bool) or not isinstance(value, (int, str)):
         raise PackageError(f"{field} must be an integer or a 0x-prefixed string")
@@ -634,7 +719,8 @@ def _member_map(members_dir: Path, manifest_path: Path | None,
         }
 
     try:
-        doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+        doc = json.loads(manifest_path.read_text(encoding="utf-8"),
+                         object_pairs_hook=_reject_duplicate_keys)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise PackageError(f"cannot read members manifest: {exc}") from exc
     if not isinstance(doc, dict) or doc.get("schema") != MEMBER_MAP_SCHEMA:
@@ -685,29 +771,46 @@ def _member_map(members_dir: Path, manifest_path: Path | None,
     return resolved
 
 
-def _read_member(spec: dict) -> bytes | None:
+def _read_member(spec: dict, expected_length: int) -> tuple[bytes | None, int | None, str | None]:
     path = spec.get("path")
     if path is None:
-        return None
+        return None, None, None
     if not path.exists():
-        return None
+        return None, None, None
     if not path.is_file():
         raise PackageError(f"member path is not a regular file: {path}")
+    size = path.stat().st_size
     offset = spec.get("offset")
     if offset is None:
-        return path.read_bytes()
-    length = spec["length"]
+        start = 0
+        length = size
+    else:
+        start = offset
+        length = spec["length"]
+        if start > size or length > size - start:
+            raise PackageError(
+                f"member extraction past end of {path.name}: "
+                f"need {length:#x} bytes at {start:#x}, have {size:#x}")
+    retain = length == expected_length
+    digest = hashlib.sha256()
+    data = bytearray() if retain else None
+    remaining = length
     try:
         with path.open("rb") as fh:
-            fh.seek(offset)
-            data = fh.read(length)
+            fh.seek(start)
+            while remaining:
+                chunk = fh.read(min(remaining, 1024 * 1024))
+                if not chunk:
+                    raise PackageError(
+                        f"member extraction past end of {path.name}: "
+                        f"short read with {remaining:#x} bytes remaining")
+                digest.update(chunk)
+                if data is not None:
+                    data.extend(chunk)
+                remaining -= len(chunk)
     except OSError as exc:
         raise PackageError(f"cannot read member {path.name}: {exc}") from exc
-    if len(data) != length:
-        raise PackageError(
-            f"member extraction past end of {path.name}: "
-            f"need {length:#x} bytes at {offset:#x}, got {len(data):#x}")
-    return data
+    return (bytes(data) if data is not None else None), length, digest.hexdigest()
 
 
 def _ranges(offsets: list[int]) -> list[dict]:
@@ -745,7 +848,9 @@ def _classify_offsets(offsets: list[int], ranges: list[dict]) -> tuple[list[int]
 
 def _compare_one(record: dict, built: bytes, stock: bytes | None,
                  mapping: dict, include_bytes: bool,
-                 pmgr_result: dict | None = None) -> dict:
+                 pmgr_result: dict | None = None,
+                 stock_length: int | None = None,
+                 stock_sha: str | None = None) -> dict:
     artifact = record["artifact"]
     expected_length = len(built)
     runtime_ranges = UNKNOWN_RUNTIME_RANGES.get(artifact, [])
@@ -755,7 +860,7 @@ def _compare_one(record: dict, built: bytes, stock: bytes | None,
         for r in runtime_ranges
     ]
 
-    if stock is None:
+    if stock_length is None:
         return {
             "artifact": artifact,
             "family": record["family"],
@@ -778,14 +883,15 @@ def _compare_one(record: dict, built: bytes, stock: bytes | None,
 
     input_info = {
         "file": mapping["source_file"],
-        "sha256": _sha(stock),
-        "length": len(stock),
+        "sha256": stock_sha,
+        "length": stock_length,
     }
     if mapping.get("offset") is not None:
         input_info["source_offset"] = f"0x{mapping['offset']:x}"
         input_info["mapped_length"] = mapping["length"]
 
-    if len(stock) != expected_length:
+    if stock is None or stock_length != expected_length:
+        note = f"expected {expected_length} bytes, got {stock_length}; no byte comparison"
         return {
             "artifact": artifact,
             "family": record["family"],
@@ -803,7 +909,7 @@ def _compare_one(record: dict, built: bytes, stock: bytes | None,
             "unexplained_differences": None,
             "runtime_unknown_only": False,
             "exact_match": False,
-            "note": f"expected {expected_length} bytes, got {len(stock)}; no byte comparison",
+            "note": note,
         }
 
     offsets = [i for i, (a, b) in enumerate(zip(built, stock)) if a != b]
@@ -921,13 +1027,13 @@ def cmd_compare(args) -> int:
     member_info = {}
     stock_by_name = {}
     for name in sorted(expected_names):
-        stock = _read_member(mapping[name])
-        stock_by_name[name] = stock
         spec = mapping[name]
+        stock, stock_length, stock_sha = _read_member(spec, len(artifacts[name]))
+        stock_by_name[name] = stock
         member_info[name] = {
             "file": spec["source_file"],
-            "sha256": _sha(stock) if stock is not None else None,
-            "length": len(stock) if stock is not None else None,
+            "sha256": stock_sha,
+            "length": stock_length,
             "source_offset": (f"0x{spec['offset']:x}"
                               if spec.get("offset") is not None else None),
         }
@@ -954,7 +1060,9 @@ def cmd_compare(args) -> int:
         cid = int(record["class"], 16)
         records.append(_compare_one(record, artifacts[name],
                                     stock_by_name[name], mapping[name],
-                                    args.include_bytes, pmgr_results.get(cid)))
+                                    args.include_bytes, pmgr_results.get(cid),
+                                    member_info[name]["length"],
+                                    member_info[name]["sha256"]))
     result = _comparison_report(package_report["input"], package_report, member_info,
                                 records, args.policy, args.include_bytes,
                                 bool(args.members_manifest))
@@ -1006,10 +1114,7 @@ def cmd_build(args) -> int:
         accept_unverified=args.accept_unverified_image)
     out = Path(args.out)
     _protect_build_paths(out, artifacts, Path(args.vbios))
-    _prepare_out(out, artifacts, args.force)
-    for name in sorted(artifacts):
-        (out / name).write_bytes(artifacts[name])
-    _write_report(out, report)
+    _install_package(out, artifacts, report, args.force)
     print(f"input: {report['input']['vbios_version']} "
           f"sha256 {report['input']['sha256']} ({report['support']['status']})")
     for record in report["records"]:
@@ -1094,7 +1199,8 @@ def cmd_verify(args) -> int:
     if not report_path.is_file():
         raise PackageError(f"missing {report_path}")
     try:
-        old = json.loads(report_path.read_text(encoding="utf-8"))
+        old = json.loads(report_path.read_text(encoding="utf-8"),
+                         object_pairs_hook=_reject_duplicate_keys)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise PackageError(f"cannot read report.json: {exc}") from exc
     if not isinstance(old, dict):
@@ -1147,7 +1253,13 @@ def cmd_verify(args) -> int:
     if missing:
         raise PackageError("missing package artifacts: " + ", ".join(missing))
     for name, data in sorted(artifacts.items()):
-        actual = _file_sha(out / name)
+        path = out / name
+        if not path.is_file():
+            raise PackageError(f"{name} is not a regular file")
+        if path.stat().st_size != len(data):
+            raise PackageError(
+                f"{name} size mismatch: file {path.stat().st_size}, expected {len(data)}")
+        actual = _file_sha(path)
         if actual != _sha(data):
             raise PackageError(
                 f"{name} hash mismatch: file {actual}, rebuilt {_sha(data)}")

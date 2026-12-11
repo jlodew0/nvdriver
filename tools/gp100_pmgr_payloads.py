@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import struct
 import sys
 from pathlib import Path
@@ -123,6 +124,50 @@ class PayloadError(ValueError):
 
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _canonical_path(path: Path) -> str:
+    text = os.fspath(path)
+    try:
+        real = os.path.realpath(text)
+    except OSError:
+        real = os.path.abspath(text)
+    return os.path.normcase(os.path.abspath(real))
+
+
+def _same_path(a: Path, b: Path) -> bool:
+    if _canonical_path(a) == _canonical_path(b):
+        return True
+    try:
+        if a.exists() and b.exists():
+            return os.path.samefile(a, b)
+    except (OSError, ValueError):
+        pass
+    return False
+
+
+def protect_output_paths(out: Path, names: list[str], source: Path) -> None:
+    """Refuse output destinations that alias the input ROM before writing."""
+    for name in names:
+        dest = out / name
+        if _same_path(dest, source):
+            raise PayloadError(
+                f"refusing output destination {dest}: it aliases the input ROM "
+                f"({source})")
+
+
+def _table_layout(rom: bytes, table: int, min_header: int, min_stride: int,
+                  max_count: int, label: str) -> tuple[int, int, int]:
+    """Validate a BIT 'P' table header and its declared extent."""
+    if table < 0 or table + 4 > len(rom):
+        raise PayloadError(f"{label} table header past end")
+    header, stride, count = (rd_u8(rom, table + 1), rd_u8(rom, table + 2),
+                             rd_u8(rom, table + 3))
+    if header < min_header or stride < min_stride or count > max_count:
+        raise PayloadError(f"unsupported {label} table")
+    if table + header + count * stride > len(rom):
+        raise PayloadError(f"{label} table past end")
+    return header, stride, count
 
 
 def rd_u8(data: bytes, at: int) -> int:
@@ -309,11 +354,11 @@ def emit_i2c_devices(vb: Vbios) -> bytes:
 
 def _voltage_max(rom: bytes, table: int) -> int:
     """Return the device-0 maximum voltage from a validated voltage table."""
-    header, stride, count = rd_u8(rom, table + 1), rd_u8(rom, table + 2), rd_u8(rom, table + 3)
-    if header < 4 or count < 1 or stride < 16:
+    header, stride, count = _table_layout(rom, table, 4, 16, 255, "voltage")
+    if count < 1:
         raise PayloadError("unsupported voltage table")
     row = table + header
-    if row + 16 > len(rom) or table + header + count * stride > len(rom):
+    if row + 16 > len(rom):
         raise PayloadError("voltage table past end")
     return rd_u32(rom, row + 12)
 
@@ -325,10 +370,8 @@ def emit_power_equations(vb: Vbios) -> bytes:
     volt = vb.table(0x6C)
     if t is None or volt is None:
         raise PayloadError("missing power-equation or voltage table")
-    header, stride, count = (rd_u8(vb.rom, t + 1), rd_u8(vb.rom, t + 2),
-                             rd_u8(vb.rom, t + 3))
-    if stride < 25 or count > 32:
-        raise PayloadError("unsupported power-equation table")
+    header, stride, count = _table_layout(
+        vb.rom, t, 4, 25, 32, "power-equation")
     vmax = _voltage_max(vb.rom, volt)
     mask = 0
     for i in range(count):
@@ -362,10 +405,8 @@ def emit_power_sensors(vb: Vbios) -> bytes:
     if t is None:
         raise PayloadError("missing power-sensor table")
     ihs, inum, ies = _dcb_i2c_layout(vb.rom, i2c)
-    header, stride, count = (rd_u8(vb.rom, t + 1), rd_u8(vb.rom, t + 2),
-                             rd_u8(vb.rom, t + 3))
-    if stride < 13 or count > 32:
-        raise PayloadError("unsupported power-sensor table")
+    header, stride, count = _table_layout(
+        vb.rom, t, 4, 13, 32, "power-sensor")
     mask = 0
     for i in range(count):
         v = t + header + i * stride
@@ -378,7 +419,10 @@ def emit_power_sensors(vb: Vbios) -> bytes:
             dev = rd_u8(vb.rom, v + 1)
             if dev >= inum:
                 raise PayloadError("sensor references a missing I2C device")
-            out.u32(e, rd_u8(vb.rom, i2c + ihs + dev * ies))
+            i2c_row = i2c + ihs + dev * ies
+            if rd_u8(vb.rom, i2c_row) == 0xFF:
+                raise PayloadError("sensor references an unused DCB I2C row")
+            out.u32(e, rd_u8(vb.rom, i2c_row))
             out.u32(e + 4, CONST["fxp4_12_one"])
             for c in range(3):
                 out.u16(e + 0x0E + 4 * c, 1)
@@ -405,10 +449,8 @@ def _pwr_devices(vb: Vbios):
     t = vb.table(0x3C)
     if t is None:
         raise PayloadError("missing power-device table")
-    header, stride, count = (rd_u8(vb.rom, t + 1), rd_u8(vb.rom, t + 2),
-                             rd_u8(vb.rom, t + 3))
-    if stride < 16 or count > 32:
-        raise PayloadError("unsupported power-device table")
+    header, stride, count = _table_layout(
+        vb.rom, t, 4, 16, 32, "power-device")
     mask = smask = 0
     top = 0
     for i in range(count):
@@ -484,10 +526,8 @@ def emit_power_policy(vb: Vbios) -> bytes:
     t = vb.table(0x2C)
     if t is None:
         raise PayloadError("missing power-policy table")
-    hdr, stride, count = (rd_u8(vb.rom, t + 1), rd_u8(vb.rom, t + 2),
-                          rd_u8(vb.rom, t + 3))
-    if stride < 42 or count > 32:
-        raise PayloadError("unsupported power-policy table")
+    hdr, stride, count = _table_layout(
+        vb.rom, t, 4, 42, 32, "power-policy")
     mask = 0
     for i in range(count):
         v = t + hdr + i * stride
@@ -562,10 +602,8 @@ def emit_power_policy(vb: Vbios) -> bytes:
     rel = vb.table(0x4C)
     if rel is None:
         raise PayloadError("missing policy relationship table")
-    rhs, res, rn = (rd_u8(vb.rom, rel + 1), rd_u8(vb.rom, rel + 2),
-                    rd_u8(vb.rom, rel + 3))
-    if res < 3 or rn > 32:
-        raise PayloadError("unsupported policy relationship table")
+    rhs, res, rn = _table_layout(
+        vb.rom, rel, 4, 3, 32, "policy relationship")
     for i in range(rn):
         r = rel + rhs + i * res
         out.u32(sub + 0x10 + i * 0x30 + 4, rd_u8(vb.rom, r))
@@ -577,7 +615,8 @@ def emit_power_policy(vb: Vbios) -> bytes:
     empty = vb.table(0x44)
     if empty is None:
         raise PayloadError("missing empty policy relation table")
-    empty_count = rd_u8(vb.rom, empty + 3)
+    _, _, empty_count = _table_layout(
+        vb.rom, empty, 4, 0, 32, "empty policy relation")
     if empty_count != 0:
         raise PayloadError("unsupported non-empty policy relation table")
     out.u32(sub2, 0x01 | 0xFF << 8 | 0xFF << 16)
@@ -715,8 +754,12 @@ def cmd_build(args) -> int:
     vb = open_vbios(rom, args.image_base, args.legacy_size, args.extended_start)
     blobs = build(vb, args.policy)
     out = Path(args.out)
-    out.mkdir(parents=True, exist_ok=True)
     selected = ALL_GROUPS if args.policy else GROUPS
+    protect_output_paths(
+        out,
+        [f"pmgr-{g['class']:02x}.bin" for g in selected] + ["manifest.json"],
+        Path(args.vbios))
+    out.mkdir(parents=True, exist_ok=True)
     for g in selected:
         (out / f"pmgr-{g['class']:02x}.bin").write_bytes(blobs[g["class"]])
     (out / "manifest.json").write_text(
@@ -734,7 +777,7 @@ def cmd_verify(args) -> int:
     vb = open_vbios(rom, args.image_base, args.legacy_size, args.extended_start)
     blobs = build(vb, args.policy)
     surface = Path(args.surface).read_bytes()
-    base = int(args.base, 0)
+    base = args.base
     result = verify(vb, surface, base, blobs, args.policy)
     if args.json:
         print(json.dumps({"base": f"0x{base:08x}", "groups": result}, indent=2))
@@ -825,7 +868,7 @@ def main(argv: list[str]) -> int:
             s.add_argument("--out", required=True)
         if name == "verify":
             s.add_argument("--surface", required=True)
-            s.add_argument("--base", required=True)
+            s.add_argument("--base", required=True, type=lambda x: int(x, 0))
             s.add_argument("--json", action="store_true")
         if name == "compare":
             s.add_argument("--capture", required=True)

@@ -132,6 +132,63 @@ class SyntheticPackageTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 2)
         self.assertIn("non-empty policy relation", proc.stderr)
 
+    def test_standalone_sibling_tables_reject_short_headers(self):
+        cases = [
+            (0x441, package.pmgr.emit_power_sensors),  # 0x28 sensors
+            (0x461, package.pmgr.emit_power_devices),  # 0x3c devices
+            (0x561, package.pmgr.emit_power_policy),   # 0x2c policy
+            (0x601, package.pmgr.emit_power_policy),   # 0x4c relationships
+        ]
+        for offset, emitter in cases:
+            with self.subTest(offset=hex(offset)):
+                rom = bytearray(self.rom.read_bytes())
+                rom[offset] = 0
+                vb = package.pmgr.open_vbios(bytes(rom))
+                with self.assertRaises(package.pmgr.PayloadError):
+                    emitter(vb)
+
+
+    def test_therm_report_carries_full_channel_mask(self):
+        rom = bytearray(self.rom.read_bytes())
+        rom[0x523] = 33  # channel count including slot 32
+        row = 0x520 + 9 + 32 * 5
+        rom[row:row + 5] = bytes([1, 0, 0, 0, 1])
+        path = self.dir / "mask.rom"
+        path.write_bytes(rom)
+        out = self.dir / "mask-out"
+        proc = run("build", "--vbios", path, "--out", out,
+                   "--accept-unverified-image")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads((out / "report.json").read_text())
+        rec = next(r for r in report["records"] if r["class"] == "0x23")
+        mask = rec["header"]["mask_hex"]
+        self.assertEqual(len(mask), 64)
+        mask_bytes = bytes.fromhex(mask)
+        self.assertEqual(mask_bytes[0] & 0x03, 0x03)
+        self.assertEqual(mask_bytes[4] & 0x01, 0x01)
+
+    def test_verify_rejects_duplicate_report_keys(self):
+        out = self._build(self.dir / "out")
+        path = out / "report.json"
+        text = path.read_text()
+        text = text.replace('"summary": {',
+                            '"summary": {\n    "stock_equivalent": true,', 1)
+        path.write_text(text)
+        proc = run("verify", "--vbios", self.rom, "--out", out)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("duplicate JSON key", proc.stderr)
+
+    def test_verify_rejects_non_regular_artifact(self):
+        if not hasattr(os, "mkfifo"):
+            self.skipTest("FIFO creation unavailable")
+        out = self._build(self.dir / "out")
+        target = out / "therm-22.bin"
+        target.unlink()
+        os.mkfifo(target)
+        proc = run("verify", "--vbios", self.rom, "--out", out)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("not a regular file", proc.stderr)
+
     def test_build_is_deterministic(self):
         a = self.dir / "a"
         b = self.dir / "b"
@@ -231,6 +288,30 @@ class SyntheticPackageTests(unittest.TestCase):
         proc = run("identify", "--vbios", bad)
         self.assertEqual(proc.returncode, 2)
         self.assertIn("larger than the", proc.stderr)
+
+    def test_install_failure_preserves_previous_package(self):
+        out = self._build(self.dir / "out")
+        before = {p.name: p.read_bytes() for p in out.iterdir() if p.is_file()}
+        report, artifacts = package.build_records(
+            self.rom.read_bytes(), filename=str(self.rom),
+            include_policy=False, accept_unverified=True)
+        entries = list(out.iterdir())
+        real_replace = package.os.replace
+        calls = 0
+
+        def flaky(src, dst):
+            nonlocal calls
+            calls += 1
+            if calls == len(entries) + 2:
+                raise OSError("injected install failure")
+            return real_replace(src, dst)
+
+        with mock.patch.object(package.os, "replace", side_effect=flaky):
+            with self.assertRaises(package.PackageError):
+                package._install_package(out, artifacts, report, True)
+        after = {p.name: p.read_bytes() for p in out.iterdir() if p.is_file()}
+        self.assertEqual(after, before)
+        self.assertEqual(list(self.dir.glob(".gp100-*")), [])
 
     def test_force_preflights_all_output_entries_before_deleting(self):
         out = self.dir / "out"
@@ -342,13 +423,15 @@ class SyntheticPackageTests(unittest.TestCase):
         path.write_bytes(b"0123456789")
         with mock.patch.object(Path, "read_bytes",
                                side_effect=AssertionError("whole-file read")):
-            data = package._read_member({
+            data, length, digest = package._read_member({
                 "path": path,
                 "offset": 2,
                 "length": 4,
                 "source_file": "container.bin",
-            })
+            }, 4)
         self.assertEqual(data, b"2345")
+        self.assertEqual(length, 4)
+        self.assertEqual(digest, package._sha(b"2345"))
 
     def test_mapped_member_short_read_is_refused(self):
         path = self.dir / "short-container.bin"
@@ -359,8 +442,34 @@ class SyntheticPackageTests(unittest.TestCase):
                 "offset": 2,
                 "length": 4,
                 "source_file": "short-container.bin",
-            })
+            }, 4)
         self.assertIn("member extraction past end", str(caught.exception))
+
+    def test_mapped_member_huge_length_is_refused_before_read(self):
+        path = self.dir / "container.bin"
+        path.write_bytes(b"0123456789")
+        with self.assertRaises(package.PackageError) as caught:
+            package._read_member({
+                "path": path,
+                "offset": 0,
+                "length": 1 << 63,
+                "source_file": "container.bin",
+            }, 4)
+        self.assertIn("member extraction past end", str(caught.exception))
+        self.assertNotIsInstance(caught.exception, OverflowError)
+
+    def test_member_length_mismatch_returns_digest_without_bytes(self):
+        path = self.dir / "oversized-member.bin"
+        path.write_bytes(b"0123456789")
+        data, length, digest = package._read_member({
+            "path": path,
+            "offset": None,
+            "length": None,
+            "source_file": "oversized-member.bin",
+        }, 4)
+        self.assertIsNone(data)
+        self.assertEqual(length, 10)
+        self.assertEqual(digest, package._sha(b"0123456789"))
 
     def test_verify_detects_tampered_artifact(self):
         out = self.dir / "out"
@@ -692,6 +801,7 @@ class SyntheticPackageTests(unittest.TestCase):
                        "--accept-unverified-image", "--force")
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(run("verify", "--vbios", self.rom, "--out", out).returncode, 0)
+        self.assertEqual(list(self.dir.glob(".gp100-*")), [])
 
     def test_selftest_passes(self):
         proc = run("selftest")

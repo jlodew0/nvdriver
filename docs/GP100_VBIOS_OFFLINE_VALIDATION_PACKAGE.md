@@ -11,7 +11,7 @@ The package reuses `tools/gp100_pmgr_payloads.py` (PMGR unit `0x18`, records
 #5-#9) and `tools/gp100_therm_payloads.py` (THERM unit `0x14`, classes
 `0x22`/`0x23`; class `0x24` refused). It adds a strict input gate,
 deterministic report verification, a local stock-member comparison and a
-standalone distribution builder.
+prebuilt standalone distribution.
 
 This is offline serializer evidence only. It is **not** a physical
 qualification and does **not** demonstrate thermal or power protection.
@@ -64,7 +64,7 @@ Add the optional PMGR #9 policy record:
 
 ```bash
 python tools/gp100_vbios_offline_package.py build \
-  --vbios /path/to/p100.rom --out /tmp/gp100-package --policy
+  --vbios /path/to/p100.rom --out /tmp/gp100-package-policy --policy
 ```
 
 Recompute and compare an existing output directory, including its report
@@ -72,7 +72,7 @@ claims, record hashes, provenance, limitations and deterministic layout:
 
 ```bash
 python tools/gp100_vbios_offline_package.py verify \
-  --vbios /path/to/p100.rom --out /tmp/gp100-package
+  --vbios /path/to/p100.rom --out /tmp/gp100-package-policy
 ```
 
 Compare with local stock members (never uploaded):
@@ -278,13 +278,14 @@ NV_RS_GP100_4D0001_VBIOS
 They assert the input SHA256, version, `support.status = reference-image` and
 every reference record hash. Without the variables, the reference tests skip.
 
-Current local evidence for this fix branch: the package suite is 54 tests,
-53 pass and 1 skip with all three reference dumps; without reference dumps 47
-pass and 7 skip. The existing PMGR+THERM suites are 21 tests total, 18 pass and
-3 skip. Combined full run: 71 pass and 4 skip out of 75 tests; combined envless:
-65 pass and 10 skip. The original 29-test package suite still passes 29/29 with
-the reference dumps. The repository-only distribution-text checks remain
-separate.
+Current local evidence for this fix branch: the package suite is 61 tests.
+On Windows it is 59 pass and 2 skip with all three reference dumps; without
+reference dumps 53 pass and 8 skip. The existing PMGR+THERM suites are 26 tests
+total, 23 pass and 3 skip. Combined Windows runs: 82 pass and 5 skip out of 87
+tests with references, and 76 pass and 11 skip without them. On a CPU-only
+Linux host the envless combined run is 78 pass and 9 skip. The original 29-test
+package suite still passes 29/29 with the reference dumps. Repository-only
+distribution-text checks remain separate.
 
 The suite covers: build/verify, report tamper rejection, report/input path
 aliases, 4D/41/3A reference builds, cross-version identical records,

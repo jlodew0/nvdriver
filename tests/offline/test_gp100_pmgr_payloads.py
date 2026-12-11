@@ -222,6 +222,45 @@ class Gp100PmgrPayloadTests(unittest.TestCase):
         with self.assertRaises(P.PayloadError):
             P._voltage_max(bytes(rom), 0x480)
 
+    def test_refuses_sensor_reference_to_unused_dcb_row(self):
+        rom = bytearray(synthetic_vbios())
+        rom[0x3C5] = 1  # sensor type-1 points at the 0xff DCB terminator row
+        bad = self.dir / "sensor-unused.rom"
+        bad.write_bytes(rom)
+        proc = run("build", "--vbios", bad, "--out", self.dir / "out")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("unused DCB I2C row", proc.stderr)
+
+    def test_refuses_short_equation_header(self):
+        rom = bytearray(synthetic_vbios())
+        rom[0x441] = 0  # equation header size
+        bad = self.dir / "equation-short.rom"
+        bad.write_bytes(rom)
+        proc = run("build", "--vbios", bad, "--out", self.dir / "out")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("power-equation table", proc.stderr)
+
+    def test_verify_rejects_non_numeric_base(self):
+        out = self.dir / "out"
+        self.assertEqual(run("build", "--vbios", self.rom, "--out", out).returncode, 0)
+        path = self.dir / "surface.bin"
+        path.write_bytes(bytes(0x100))
+        proc = run("verify", "--vbios", self.rom, "--surface", path, "--base", "nope")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("argument --base", proc.stderr)
+        self.assertIn("invalid", proc.stderr)
+
+    def test_build_refuses_manifest_alias_of_input_rom(self):
+        out = self.dir / "out"
+        out.mkdir()
+        input_rom = out / "manifest.json"
+        input_rom.write_bytes(synthetic_vbios())
+        before = input_rom.read_bytes()
+        proc = run("build", "--vbios", input_rom, "--out", out)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("aliases the input ROM", proc.stderr)
+        self.assertEqual(input_rom.read_bytes(), before)
+
     def test_surface_signature_is_unique_at_the_group_base(self):
         out = self.dir / "out"
         self.assertEqual(run("build", "--vbios", self.rom, "--out", out).returncode, 0)

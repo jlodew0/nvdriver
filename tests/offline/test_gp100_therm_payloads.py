@@ -123,6 +123,19 @@ class ThermPayloads(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("BIOS GPU class 1", result.stderr)
 
+    def test_build_refuses_artifact_alias_of_input_rom(self):
+        out = self._out()
+        rom_path = out / "therm-22.bin"
+        rom_path.write_bytes(synthetic_vbios())
+        before = rom_path.read_bytes()
+        proc = subprocess.run(
+            [sys.executable, str(TOOL), "--rom", str(rom_path),
+             "build", "--out", str(out)],
+            capture_output=True, text=True, creationflags=_CREATE_NO_WINDOW)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("aliases the input ROM", proc.stderr)
+        self.assertEqual(rom_path.read_bytes(), before)
+
     def test_refuses_truncated_thermal_header(self):
         rom = bytearray(synthetic_vbios())
         # Point BIT 'P' 0x14 at the final three bytes, where only the
