@@ -131,7 +131,8 @@ THERM_REQUIRED_SLOTS = {
     0x48: "thermal channels",
 }
 
-VERSION_RE = re.compile(rb"Version (86\.00\.[0-9A-Fa-f]{2}\.[0-9A-Fa-f]{2}\.[0-9A-Fa-f]{2})")
+VERSION_RE = re.compile(
+    rb"Version (86\.00\.[0-9A-Fa-f]{2}\.[0-9A-Fa-f]{2}\.[0-9A-Fa-f]{2})(?![0-9A-Fa-f.])")
 
 PROVEN_FIELDS = [
     {"record": "PMGR #5 (0x2a)",
@@ -153,7 +154,7 @@ PROVEN_FIELDS = [
 RUNTIME_UNKNOWN = [
     {"record": "PMGR #8 (0x28)",
      "fields": "+0x0c, +0x12, +0x14 (with +0x18/+0x1c derived)",
-     "reason": "Seven Pmgr runtime fields (+0xdd9/+0xdda/+0xdde/+0xe00/+0xde0/+0xde4); no P100 writer or capture was found. Defaults stay zero; V100 2/100/1 are reference values only."},
+     "reason": "Seven Pmgr runtime fields (+0xdd9/+0xdda/+0xdde/+0xe00/+0xde0/+0xde4); no P100 writer or capture was found. The builder emits unverified V100 reference values 2/100/1 at +0x0c/+0x12/+0x14, not proven P100 defaults."},
     {"record": "PMGR #7 (0x27)",
      "fields": "+0x10, 0x1000, 0xa00007ef, type-2 ambiguous bytes",
      "reason": "0x10 is the V100 clock-domain-0x17 reference, not a proven P100 constant; 0x1000/0xa00007ef remain unresolved format/ABI values."},
@@ -244,7 +245,8 @@ def _file_sha(path: Path) -> str:
 def _read_rom(path: Path) -> bytes:
     if not path.is_file():
         raise PackageError(f"VBIOS path is not a regular file: {path}")
-    data = path.read_bytes()
+    with path.open("rb") as fh:
+        data = fh.read(MAX_ROM_BYTES + 1)
     if not data:
         raise PackageError("VBIOS is empty")
     if len(data) > MAX_ROM_BYTES:
@@ -255,14 +257,14 @@ def _read_rom(path: Path) -> bytes:
 
 def read_version(rom: bytes) -> str:
     """Return the single VBIOS version string, or refuse the input."""
-    found = {m.group(1).decode("ascii").upper() for m in VERSION_RE.finditer(rom)}
+    found = [m.group(1).decode("ascii").upper() for m in VERSION_RE.finditer(rom)]
     if not found:
         raise PackageError(
             "no 'Version 86.00.XX.XX.XX' string found; refusing unknown input")
     if len(found) != 1:
         raise PackageError(
-            "ambiguous VBIOS version strings found: " + ", ".join(sorted(found)))
-    return found.pop()
+            f"expected exactly one VBIOS version marker, found {len(found)}")
+    return found[0]
 
 
 def identify(rom: bytes, filename: str = "<memory>") -> dict:
@@ -521,9 +523,13 @@ def _prepare_out(out: Path, artifacts: dict[str, bytes], force: bool) -> None:
                 raise PackageError(
                     "output directory is not empty; pass --force to replace "
                     "package artifacts")
+            unsafe = sorted(p.name for p in entries if not p.is_file())
+            if unsafe:
+                raise PackageError(
+                    "output directory contains entries that cannot be replaced "
+                    "safely: " + ", ".join(unsafe))
             for p in entries:
-                if p.is_file():
-                    p.unlink()
+                p.unlink()
     out.mkdir(parents=True, exist_ok=True)
 
 
@@ -579,6 +585,17 @@ def _protect_report_path(report_path: Path,
                 f"({path})")
 
 
+def _protect_build_paths(out: Path, artifacts: dict[str, bytes],
+                         rom_path: Path) -> None:
+    """Refuse build destinations that alias the input VBIOS."""
+    for name in sorted(set(artifacts) | {"report.json"}):
+        dest = out / name
+        if _same_path(dest, rom_path):
+            raise PackageError(
+                f"refusing build destination {dest}: it aliases the input VBIOS "
+                f"({rom_path})")
+
+
 def _parse_int(value, field: str) -> int:
     if isinstance(value, bool) or not isinstance(value, (int, str)):
         raise PackageError(f"{field} must be an integer or a 0x-prefixed string")
@@ -603,6 +620,7 @@ def _member_map(members_dir: Path, manifest_path: Path | None,
     """
     if not members_dir.is_dir():
         raise PackageError(f"members directory does not exist: {members_dir}")
+    all_names = set(expected_names) | (allowed_extra or set())
     if manifest_path is None:
         return {
             name: {
@@ -611,12 +629,12 @@ def _member_map(members_dir: Path, manifest_path: Path | None,
                 "length": None,
                 "source_file": name,
             }
-            for name in sorted(expected_names)
+            for name in sorted(all_names)
         }
 
     try:
         doc = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise PackageError(f"cannot read members manifest: {exc}") from exc
     if not isinstance(doc, dict) or doc.get("schema") != MEMBER_MAP_SCHEMA:
         raise PackageError(f"members manifest schema must be {MEMBER_MAP_SCHEMA!r}")
@@ -630,8 +648,7 @@ def _member_map(members_dir: Path, manifest_path: Path | None,
 
     resolved: dict[str, dict] = {}
     for name, spec in members.items():
-        if name not in expected_names:
-            # A policy member may be supplied without --policy; it is ignored.
+        if name not in all_names:
             continue
         if not isinstance(spec, dict):
             raise PackageError(f"manifest entry {name!r} must be an object")
@@ -675,16 +692,21 @@ def _read_member(spec: dict) -> bytes | None:
         return None
     if not path.is_file():
         raise PackageError(f"member path is not a regular file: {path}")
-    data = path.read_bytes()
     offset = spec.get("offset")
     if offset is None:
-        return data
+        return path.read_bytes()
     length = spec["length"]
-    if offset + length > len(data):
+    try:
+        with path.open("rb") as fh:
+            fh.seek(offset)
+            data = fh.read(length)
+    except OSError as exc:
+        raise PackageError(f"cannot read member {path.name}: {exc}") from exc
+    if len(data) != length:
         raise PackageError(
             f"member extraction past end of {path.name}: "
-            f"offset {offset:#x} + {length:#x} > {len(data):#x}")
-    return data[offset:offset + length]
+            f"need {length:#x} bytes at {offset:#x}, got {len(data):#x}")
+    return data
 
 
 def _ranges(offsets: list[int]) -> list[dict]:
@@ -982,6 +1004,7 @@ def cmd_build(args) -> int:
         rom, filename=args.vbios, include_policy=args.policy,
         accept_unverified=args.accept_unverified_image)
     out = Path(args.out)
+    _protect_build_paths(out, artifacts, Path(args.vbios))
     _prepare_out(out, artifacts, args.force)
     for name in sorted(artifacts):
         (out / name).write_bytes(artifacts[name])
@@ -1071,31 +1094,42 @@ def cmd_verify(args) -> int:
         raise PackageError(f"missing {report_path}")
     try:
         old = json.loads(report_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise PackageError(f"cannot read report.json: {exc}") from exc
+    if not isinstance(old, dict):
+        raise PackageError("report.json root must be an object")
     if old.get("schema") != SCHEMA:
         raise PackageError(f"unsupported report schema: {old.get('schema')!r}")
     _validate_report_claims(old)
     options = old.get("options")
-    if not isinstance(options, dict) or "include_policy" not in options:
+    if not isinstance(options, dict):
         raise PackageError("report.json has no valid options block")
+    include_policy = options.get("include_policy")
+    accept = options.get("accept_unverified_image")
+    if not isinstance(include_policy, bool):
+        raise PackageError("report.json options.include_policy must be boolean")
+    if not isinstance(accept, bool):
+        raise PackageError("report.json options.accept_unverified_image must be boolean")
     support = old.get("support")
     if not isinstance(support, dict):
         raise PackageError("report.json has no valid support block")
     status = support.get("status")
-    accept = status == "version-only-unverified-image"
-    if status not in {"reference-image", "version-only-unverified-image"}:
+    if not isinstance(status, str) or status not in {
+            "reference-image", "version-only-unverified-image"}:
         raise PackageError(f"unknown support status in report.json: {status!r}")
     input_block = old.get("input")
     if not isinstance(input_block, dict) or not isinstance(input_block.get("sha256"), str):
         raise PackageError("report.json has no valid input block")
+    file_label = input_block.get("file")
+    if not isinstance(file_label, str) or not file_label:
+        raise PackageError("report.json input.file must be a non-empty string")
 
     rom = _read_rom(Path(args.vbios))
     if _sha(rom) != input_block["sha256"]:
         raise PackageError("input VBIOS SHA256 does not match report.json")
     report, artifacts = build_records(
-        rom, filename=input_block.get("file", args.vbios),
-        include_policy=bool(options["include_policy"]),
+        rom, filename=file_label,
+        include_policy=include_policy,
         accept_unverified=accept)
     _validate_report_claims(report)
     diffs = _report_diffs(report, old)

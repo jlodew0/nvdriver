@@ -48,6 +48,9 @@ def _table(rom: bytes, vb: Vbios, slot: int, header: bytes) -> tuple[int, int]:
     at = vb.table(slot)
     if at is None:
         raise PayloadError(f"BIT 'P' slot {slot:#x} missing")
+    if at < 0 or at + len(header) + 1 > len(rom):
+        raise PayloadError(
+            f"BIT 'P' slot {slot:#x} has a truncated thermal table header")
     head = rom[at:at + len(header)]
     if head != header:
         raise PayloadError(

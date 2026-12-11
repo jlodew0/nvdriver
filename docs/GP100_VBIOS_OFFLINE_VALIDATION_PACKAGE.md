@@ -32,7 +32,6 @@ runtime behaviour.
 tools/gp100_vbios_offline_package.py
 tools/gp100_pmgr_payloads.py          (reused serializer)
 tools/gp100_therm_payloads.py         (reused serializer)
-tools/build_gp100_vbios_offline_dist.py
 tests/offline/test_gp100_vbios_offline_package.py
 tests/offline/test_gp100_pmgr_payloads.py
 tests/offline/test_gp100_therm_payloads.py
@@ -159,8 +158,9 @@ pmgr-2a.bin, pmgr-26.bin, pmgr-27.bin, pmgr-28.bin,
 pmgr-29.bin (optional), therm-22.bin, therm-23.bin
 ```
 
-Each file is the exact group payload, starting at its E32 header
-(`01 ff <class> 00`) and ending at the documented length. A replay header,
+Each PMGR file is the exact group payload, starting at its E32 header
+(`01 ff <class> 00`) and ending at the documented length. THERM files use
+`01 01 22 00` for devices and `02 01 23 00` for channels. A replay header,
 transport frame or surface prefix must not be included.
 
 An optional manifest maps different local names, or extracts a group from one
@@ -198,12 +198,14 @@ supports them. The input bytes are left unchanged on refusal.
 
 ## Verify behaviour
 
-`verify` rebuilds the records and the entire deterministic report, then
-compares them with the stored `report.json` by JSON path. It rejects changed
-record hashes, changed provenance, removed limitations, altered
-`stock_equivalent`/`submission_ready` claims, unknown keys and old report
-schemas. It also checks the VBIOS hash, artifact hashes, missing/extra files,
-and the expected record lengths.
+`verify` rebuilds the records and compares the deterministic report fields with
+the stored `report.json` by JSON path. The VBIOS SHA256 binds the ROM content;
+`input.file` is an informational display label, so a renamed file with the same
+bytes is accepted. `verify` rejects changed record hashes, changed provenance,
+removed limitations, altered `stock_equivalent`/`submission_ready` claims,
+unknown keys, invalid option types and old report schemas. It also checks the
+VBIOS hash, artifact hashes, missing/extra files, and the expected record
+lengths.
 
 ## Proven fields
 
@@ -221,7 +223,7 @@ and the expected record lengths.
 
 | Record | Field | Status |
 |---|---|---|
-| PMGR #8 | `+0x0c`, `+0x12`, `+0x14` | Runtime Pmgr fields (`+0xdd9..+0xe04`). No P100 writer or capture; zero defaults. V100 `2/100/1` are reference values only. |
+| PMGR #8 | `+0x0c`, `+0x12`, `+0x14` | Runtime Pmgr fields (`+0xdd9..+0xe04`). No P100 writer or capture; the builder emits unverified V100 reference values `2/100/1`, not proven P100 defaults. |
 | PMGR #7 | `+0x10`; `0x1000`; `0xa00007ef`; type-2 bytes | `108000` kHz is the V100 clock-domain-`0x17` reference; the format/ABI constants remain unresolved. |
 | PMGR #5 | `+0x8 = 0xc28` | Constant also occurs in unrelated RM code; PMGR consumer/source unresolved. |
 | PMGR #6 | type-1 mapping | Not established; the reference images contain equation types 5/5/3. |
@@ -244,22 +246,17 @@ and the expected record lengths.
 6. A local stock-member comparison can show equality or offsets for the
    supplied members; it adds no runtime, thermal or power qualification.
 
-## Standalone distribution
+## Prebuilt distribution
 
-Build a deterministic archive from a clean source tree:
-
-```bash
-python tools/build_gp100_vbios_offline_dist.py --out /path/to/delivery
-```
-
-The archive contains the package tool, both serializer dependencies, the
-package tests, this note, the dcr000 README, `LICENSE`, `THIRD_PARTY.md`,
-`PROVENANCE.md`, `DIST-MANIFEST.json` and `SHA256SUMS`. It contains no ROM,
-replay payload, stock member bytes or credential, and no private repository
-locator: provenance uses exact commits and file hashes only. The builder writes
-the archive and an external `.sha256` file. The archive is tested by extracting
-it outside the repository and running `selftest`, the unit suite and a
-build/verify/compare round-trip.
+The published archive is prebuilt from the reviewed source selection; this
+public source tree does not include a distribution builder. The archive
+contains the package tool, both serializer dependencies, the package tests,
+this note, the dcr000 README, `LICENSE`, `THIRD_PARTY.md`, `PROVENANCE.md`,
+`DIST-MANIFEST.json` and `SHA256SUMS`. It contains no ROM, replay payload,
+stock member bytes or credential, and no private repository locator:
+provenance uses exact commits and file hashes only. The archive is tested by
+extracting it outside the repository and running `selftest`, the unit suite and
+a build/verify/compare round-trip.
 
 ## Reproducible tests
 
@@ -280,21 +277,22 @@ NV_RS_GP100_4D0001_VBIOS
 They assert the input SHA256, version, `support.status = reference-image` and
 every reference record hash. Without the variables, the reference tests skip.
 
-Current local evidence: the original 29-test package suite passes 29/29 with
-all three reference dumps. The follow-up adds nine path-alias regressions,
-making the distributed package suite 38 tests: 37 pass and 1 skip on this
-Windows host (the symlink-privilege case). Without reference dumps: 32 pass and
-6 skip. Two repository-only distribution-text regressions also pass. The
-existing PMGR+THERM suites are 16 tests total, 13 pass and 3 skip. Combined
-full run: 50 pass and 4 skip out of 54 tests. The original narrower combination
-remains 42 pass and 3 skip out of 45 tests.
+Current local evidence for this fix branch: the package suite is 53 tests,
+52 pass and 1 skip with all three reference dumps; without reference dumps 46
+pass and 7 skip. The existing PMGR+THERM suites are 20 tests total, 17 pass and
+3 skip. Combined full run: 69 pass and 4 skip out of 73 tests; combined envless:
+63 pass and 10 skip. The original 29-test package suite still passes 29/29 with
+the reference dumps. The repository-only distribution-text checks remain
+separate.
 
 The suite covers: build/verify, report tamper rejection, report/input path
 aliases, 4D/41/3A reference builds, cross-version identical records,
 comparison identity, changed-byte offsets, runtime-unknown labelling, missing
 members, truncated members, manifest aliases and offsets, unknown manifest
-names, and standalone
-`selftest`.
+names, negative/oversized surface bounds, force-output preflight, build/input
+alias protection, mapped-container bounds, DCB/voltage/policy/THERM header
+refusals, version-token and duplicate-marker checks, malformed JSON/UTF-8
+handling and standalone `selftest`.
 
 ## Limitations and non-claims
 

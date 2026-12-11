@@ -73,10 +73,12 @@ therm-22.bin  #25 THERM devices
 therm-23.bin  #26 THERM channels
 ```
 
-Each file must be the exact group payload, starting at its E32 header
-(`01 ff <class> 00`) and ending at the documented group length. Do not include
-a replay header, a transport frame or a surface prefix. The expected lengths
-are in `report.json` and in the comparison output.
+Each PMGR file must be the exact group payload, starting at its E32 header
+(`01 ff <class> 00`) and ending at the documented group length. THERM files
+use their own headers: `01 01 22 00` for devices and `02 01 23 00` for
+channels. Do not include a replay header, a transport frame or a surface
+prefix. The expected lengths are in `report.json` and in the comparison
+output.
 
 If your files have different names, or live inside one local container, add a
 manifest:
@@ -116,8 +118,12 @@ Exit status:
 - `0`: every supplied member is present, the expected length and byte-for-byte
   identical.
 - `1`: the comparison completed, but at least one member is different, missing
-  or the wrong length.
-- `2`: invalid input, unsupported version, bad manifest or malformed member.
+  or has the wrong length.
+- `2`: invalid command input, unsupported version, a bad/unreadable manifest,
+  an unreadable or invalid member path, or another refused input.
+
+`input.file` in a report is an informational display label. The VBIOS SHA256
+binds the ROM content, so a renamed file with identical bytes is accepted.
 
 The comparison prints and writes:
 

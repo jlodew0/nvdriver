@@ -270,12 +270,23 @@ def open_vbios(rom: bytes, image_base: int | None = None,
 
 
 # --------------------------------------------------------------------- #5
+def _dcb_i2c_layout(rom: bytes, table: int) -> tuple[int, int, int]:
+    """Validate a DCB I2C table and return (header, count, stride)."""
+    header, count, stride = (rd_u8(rom, table + 1), rd_u8(rom, table + 2),
+                             rd_u8(rom, table + 3))
+    if header < 4 or stride < 4:
+        raise PayloadError("unsupported DCB I2C table")
+    if count > 32:
+        raise PayloadError("too many DCB I2C devices")
+    if table + header + count * stride > len(rom):
+        raise PayloadError("unsupported DCB I2C table")
+    return header, count, stride
+
+
 def emit_i2c_devices(vb: Vbios) -> bytes:
     out = Writer(0x210)
     t = vb.dcb_i2c_devices()
-    header, count, stride = rd_u8(vb.rom, t + 1), rd_u8(vb.rom, t + 2), rd_u8(vb.rom, t + 3)
-    if stride < 4 or t + header + count * stride > len(vb.rom):
-        raise PayloadError("unsupported DCB I2C table")
+    header, count, stride = _dcb_i2c_layout(vb.rom, t)
     mask, k = 0, 0
     for i in range(count):
         d = t + header + i * stride
@@ -296,6 +307,17 @@ def emit_i2c_devices(vb: Vbios) -> bytes:
     return bytes(out.buf)
 
 
+def _voltage_max(rom: bytes, table: int) -> int:
+    """Return the device-0 maximum voltage from a validated voltage table."""
+    header, stride, count = rd_u8(rom, table + 1), rd_u8(rom, table + 2), rd_u8(rom, table + 3)
+    if count < 1 or stride < 16:
+        raise PayloadError("unsupported voltage table")
+    row = table + header
+    if row + 16 > len(rom) or table + header + count * stride > len(rom):
+        raise PayloadError("voltage table past end")
+    return rd_u32(rom, row + 12)
+
+
 # --------------------------------------------------------------------- #6
 def emit_power_equations(vb: Vbios) -> bytes:
     out = Writer(0x610)
@@ -307,7 +329,7 @@ def emit_power_equations(vb: Vbios) -> bytes:
                              rd_u8(vb.rom, t + 3))
     if stride < 25 or count > 32:
         raise PayloadError("unsupported power-equation table")
-    vmax = rd_u32(vb.rom, volt + rd_u8(vb.rom, volt + 1) + 12)
+    vmax = _voltage_max(vb.rom, volt)
     mask = 0
     for i in range(count):
         v = t + header + i * stride
@@ -339,8 +361,7 @@ def emit_power_sensors(vb: Vbios) -> bytes:
     i2c = vb.dcb_i2c_devices()
     if t is None:
         raise PayloadError("missing power-sensor table")
-    ihs, inum, ies = (rd_u8(vb.rom, i2c + 1), rd_u8(vb.rom, i2c + 2),
-                      rd_u8(vb.rom, i2c + 3))
+    ihs, inum, ies = _dcb_i2c_layout(vb.rom, i2c)
     header, stride, count = (rd_u8(vb.rom, t + 1), rd_u8(vb.rom, t + 2),
                              rd_u8(vb.rom, t + 3))
     if stride < 13 or count > 32:
@@ -556,8 +577,11 @@ def emit_power_policy(vb: Vbios) -> bytes:
     empty = vb.table(0x44)
     if empty is None:
         raise PayloadError("missing empty policy relation table")
+    empty_count = rd_u8(vb.rom, empty + 3)
+    if empty_count != 0:
+        raise PayloadError("unsupported non-empty policy relation table")
     out.u32(sub2, 0x01 | 0xFF << 8 | 0xFF << 16)
-    out.u16(sub2 + 4, rd_u8(vb.rom, empty + 3))
+    out.u16(sub2 + 4, empty_count)
     return bytes(out.buf)
 
 
@@ -638,6 +662,10 @@ def verify(vb: Vbios, surface: bytes, base: int, blobs: dict[int, bytes], includ
     for g in (ALL_GROUPS if include_policy else GROUPS):
         start = base + g["surface"]
         end = start + g["length"]
+        if start < 0:
+            raise PayloadError(
+                f"surface range for class 0x{g['class']:02x} starts before byte zero: {start:#x}"
+            )
         if end > len(surface):
             raise PayloadError(
                 f"surface too short for class 0x{g['class']:02x}: need {end:#x}, have {len(surface):#x}"

@@ -56,8 +56,13 @@ def run(rom, command, out=None):
 
 
 class ThermPayloads(unittest.TestCase):
+    def _out(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        return Path(tmp.name)
+
     def test_devices_follow_vbios_rows(self):
-        out = Path(tempfile.mkdtemp())
+        out = self._out()
         result = run(synthetic_vbios(), "build", out)
         self.assertEqual(result.returncode, 0, result.stderr)
         blob = (out / "therm-22.bin").read_bytes()
@@ -69,7 +74,7 @@ class ThermPayloads(unittest.TestCase):
         self.assertEqual(blob[0x11:0x30], bytes(0x1F))  # runtime fields zero
 
     def test_channels_follow_vbios_rows(self):
-        out = Path(tempfile.mkdtemp())
+        out = self._out()
         result = run(synthetic_vbios(), "build", out)
         self.assertEqual(result.returncode, 0, result.stderr)
         blob = (out / "therm-23.bin").read_bytes()
@@ -90,7 +95,7 @@ class ThermPayloads(unittest.TestCase):
         self.assertEqual(blob[0x90], 0)
 
     def test_deterministic_and_manifest_marks_unresolved(self):
-        out = Path(tempfile.mkdtemp())
+        out = self._out()
         self.assertEqual(run(synthetic_vbios(), "build", out).returncode, 0)
         first = (out / "therm-23.bin").read_bytes()
         self.assertEqual(run(synthetic_vbios(), "build", out).returncode, 0)
@@ -103,21 +108,31 @@ class ThermPayloads(unittest.TestCase):
     def test_refuses_bad_channel_sensor(self):
         rom = bytearray(synthetic_vbios())
         rom[0x3CE:0x3D3] = bytes([1, 0, 1, 0x10, 1])  # enabled row, sensor 16
-        result = run(bytes(rom), "build", Path(tempfile.mkdtemp()))
+        result = run(bytes(rom), "build", self._out())
         self.assertEqual(result.returncode, 2)
         self.assertIn("outside 4 bits", result.stderr)
 
     def test_refuses_non_gpu_first_device(self):
         rom = bytearray(synthetic_vbios())
         rom[0x384] = 0
-        result = run(bytes(rom), "build", Path(tempfile.mkdtemp()))
+        result = run(bytes(rom), "build", self._out())
         self.assertEqual(result.returncode, 2)
         self.assertIn("BIOS GPU class 1", result.stderr)
+
+    def test_refuses_truncated_thermal_header(self):
+        rom = bytearray(synthetic_vbios())
+        # Point BIT 'P' 0x14 at the final three bytes, where only the
+        # reported header prefix can fit (the count byte is past the end).
+        rom[0x254:0x258] = (0x1DFD).to_bytes(4, "little")
+        rom[0x1FFD:0x2000] = bytes((0x10, 4, 3))
+        result = run(bytes(rom), "build", self._out())
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("truncated thermal table header", result.stderr)
 
     @unittest.skipUnless(os.environ.get("NV_RS_P100_VBIOS"), "set NV_RS_P100_VBIOS")
     def test_real_p100_thermal_tables(self):
         rom = Path(os.environ["NV_RS_P100_VBIOS"]).read_bytes()
-        out = Path(tempfile.mkdtemp())
+        out = self._out()
         result = run(rom, "build", out)
         self.assertEqual(result.returncode, 0, result.stderr)
         data = json.loads((out / "manifest.json").read_text())

@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
 TOOL = ROOT / "tools/gp100_pmgr_payloads.py"
 GROUPS = {
     0x2A: ("#5", 0x01B6E0, 0x210),
@@ -181,6 +182,35 @@ class Gp100PmgrPayloadTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 2)
         self.assertIn("surface too short", proc.stderr)
 
+    def test_verify_rejects_negative_surface_base(self):
+        out = self.dir / "out"
+        self.assertEqual(run("build", "--vbios", self.rom, "--out", out).returncode, 0)
+        path = self.dir / "surface.bin"
+        path.write_bytes(bytes(0x1000))
+        proc = run("verify", "--vbios", self.rom, "--surface", path,
+                   "--base", "-0x30000")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("starts before byte zero", proc.stderr)
+        self.assertNotIn("identical", proc.stdout)
+
+    def test_refuses_short_dcb_i2c_header(self):
+        rom = bytearray(synthetic_vbios())
+        rom[0x4C1] = 0  # DCB I2C header size
+        bad = self.dir / "dcb-short.rom"
+        bad.write_bytes(rom)
+        proc = run("build", "--vbios", bad, "--out", self.dir / "out")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("DCB I2C", proc.stderr)
+
+    def test_refuses_voltage_table_without_rows(self):
+        rom = bytearray(synthetic_vbios())
+        rom[0x483] = 0  # voltage row count
+        bad = self.dir / "voltage-empty.rom"
+        bad.write_bytes(rom)
+        proc = run("build", "--vbios", bad, "--out", self.dir / "out")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("voltage table", proc.stderr)
+
     def test_surface_signature_is_unique_at_the_group_base(self):
         out = self.dir / "out"
         self.assertEqual(run("build", "--vbios", self.rom, "--out", out).returncode, 0)
@@ -235,10 +265,6 @@ class Gp100PmgrPayloadTests(unittest.TestCase):
         self.assertGreater(int(headers["0x2a"]["mask"], 16), 0)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class Gp100PmgrRuntimeHeaderTests(unittest.TestCase):
     def test_manifest_marks_device_header_runtime_unverified(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -259,3 +285,7 @@ class Gp100PmgrRuntimeHeaderTests(unittest.TestCase):
         b = P.emit_power_devices(vb, {"0x0c": 3, "0x12": 101, "0x14": 2})
         self.assertNotEqual(a, b)
         self.assertEqual(struct.unpack_from("<I", b, 0x0C)[0], 3)
+
+
+if __name__ == "__main__":
+    unittest.main()

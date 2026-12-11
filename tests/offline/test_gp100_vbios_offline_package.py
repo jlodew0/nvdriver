@@ -18,6 +18,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 TOOL = ROOT / "tools/gp100_vbios_offline_package.py"
@@ -116,6 +117,17 @@ class SyntheticPackageTests(unittest.TestCase):
         self.assertEqual(report["summary"]["records"], 7)
         self.assertIn("0x29", report["summary"]["classes"])
 
+    def test_policy_serializer_refuses_nonempty_empty_relation_table(self):
+        rom = bytearray(self.rom.read_bytes())
+        rom[0x622] = 4  # non-zero stride so preflight reaches the serializer
+        rom[0x623] = 1  # BIT 'P' 0x44 row count in the synthetic policy group
+        bad = self.dir / "policy-nonempty.rom"
+        bad.write_bytes(rom)
+        proc = run("build", "--vbios", bad, "--out", self.dir / "out",
+                   "--accept-unverified-image", "--policy")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("non-empty policy relation", proc.stderr)
+
     def test_build_is_deterministic(self):
         a = self.dir / "a"
         b = self.dir / "b"
@@ -173,6 +185,166 @@ class SyntheticPackageTests(unittest.TestCase):
         proc = run("identify", "--vbios", bad)
         self.assertEqual(proc.returncode, 2)
         self.assertIn("no 'Version", proc.stderr)
+
+    def test_extended_version_token_is_refused(self):
+        rom = bytearray(self.rom.read_bytes())
+        rom[0xAF6] = ord("0")  # "86.00.41.00.060"
+        bad = self.dir / "extended-version.rom"
+        bad.write_bytes(rom)
+        proc = run("build", "--vbios", bad, "--out", self.dir / "out",
+                   "--accept-unverified-image")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("no 'Version", proc.stderr)
+
+    def test_duplicate_identical_version_markers_are_refused(self):
+        rom = bytearray(self.rom.read_bytes())
+        marker = b"Version 86.00.41.00.06 \r\n\x00"
+        rom[0x1000:0x1000 + len(marker)] = marker
+        bad = self.dir / "duplicate-version.rom"
+        bad.write_bytes(rom)
+        proc = run("build", "--vbios", bad, "--out", self.dir / "out",
+                   "--accept-unverified-image")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("exactly one VBIOS version marker", proc.stderr)
+
+    def test_oversized_rom_is_refused_during_read(self):
+        bad = self.dir / "large.rom"
+        with bad.open("wb") as fh:
+            fh.seek(package.MAX_ROM_BYTES)
+            fh.write(b"x")
+        proc = run("identify", "--vbios", bad)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("larger than the", proc.stderr)
+
+    def test_force_preflights_all_output_entries_before_deleting(self):
+        out = self.dir / "out"
+        out.mkdir()
+        keep = out / "pmgr-2a.bin"
+        keep.write_bytes(b"do not delete")
+        (out / "report.json").mkdir()
+        proc = run("build", "--vbios", self.rom, "--out", out,
+                   "--accept-unverified-image", "--force")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("cannot be replaced safely", proc.stderr)
+        self.assertEqual(keep.read_bytes(), b"do not delete")
+        self.assertTrue((out / "report.json").is_dir())
+
+    def test_build_refuses_artifact_alias_of_input_rom(self):
+        out = self.dir / "out"
+        out.mkdir()
+        input_rom = out / "pmgr-2a.bin"
+        input_rom.write_bytes(self.rom.read_bytes())
+        before = input_rom.read_bytes()
+        proc = run("build", "--vbios", input_rom, "--out", out,
+                   "--accept-unverified-image", "--force")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("aliases the input VBIOS", proc.stderr)
+        self.assertEqual(input_rom.read_bytes(), before)
+
+    def test_compare_protects_skipped_policy_member(self):
+        out = self._build(self.dir / "out", "--policy")
+        member = out / "pmgr-29.bin"
+        before = member.read_bytes()
+        proc = self._compare(out, report=member)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("aliases the member/container input", proc.stderr)
+        self.assertEqual(member.read_bytes(), before)
+
+    def test_compare_protects_manifest_policy_container_when_skipped(self):
+        out = self._build(self.dir / "out", "--policy")
+        members = self.dir / "policy-container"
+        members.mkdir()
+        container = members / "policy.bin"
+        container.write_bytes((out / "pmgr-29.bin").read_bytes())
+        manifest = members / "members.json"
+        manifest.write_text(json.dumps({
+            "schema": package.MEMBER_MAP_SCHEMA,
+            "members": {"pmgr-29.bin": {"file": "policy.bin"}},
+        }))
+        before = container.read_bytes()
+        proc = self._compare(members, "--members-manifest", manifest,
+                             report=container)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("aliases the member/container input", proc.stderr)
+        self.assertEqual(container.read_bytes(), before)
+
+    def test_compare_rejects_invalid_utf8_manifest(self):
+        out = self._build(self.dir / "out", "--policy")
+        manifest = self.dir / "bad-members.json"
+        manifest.write_bytes(b"\xff\xfe")
+        proc = self._compare(out, "--members-manifest", manifest)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("cannot read members manifest", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+
+    def test_verify_rejects_invalid_utf8_report(self):
+        out = self._build(self.dir / "out", "--policy")
+        (out / "report.json").write_bytes(b"\xff\xfe")
+        proc = run("verify", "--vbios", self.rom, "--out", out)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("cannot read report.json", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+
+    def test_verify_rejects_malformed_report_types(self):
+        out = self._build(self.dir / "out", "--policy")
+        original = json.loads((out / "report.json").read_text())
+
+        def check(doc, expected):
+            (out / "report.json").write_text(
+                doc if isinstance(doc, str) else json.dumps(doc, indent=2) + "\n")
+            proc = run("verify", "--vbios", self.rom, "--out", out)
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            self.assertIn(expected, proc.stderr)
+            self.assertNotIn("Traceback", proc.stderr)
+            (out / "report.json").write_text(json.dumps(original, indent=2) + "\n")
+
+        check("[]", "root must be an object")
+        doc = json.loads(json.dumps(original))
+        doc["support"]["status"] = []
+        check(doc, "unknown support status")
+        doc = json.loads(json.dumps(original))
+        doc["input"]["file"] = {}
+        check(doc, "input.file must be a non-empty string")
+        doc = json.loads(json.dumps(original))
+        doc["options"]["accept_unverified_image"] = "yes"
+        check(doc, "accept_unverified_image must be boolean")
+        doc = json.loads(json.dumps(original))
+        doc["options"]["include_policy"] = 1
+        check(doc, "include_policy must be boolean")
+
+    def test_verify_accepts_renamed_input_file_label(self):
+        out = self._build(self.dir / "out", "--policy")
+        path = out / "report.json"
+        doc = json.loads(path.read_text())
+        doc["input"]["file"] = "renamed.rom"
+        path.write_text(json.dumps(doc, indent=2) + "\n")
+        proc = run("verify", "--vbios", self.rom, "--out", out)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_mapped_member_read_does_not_read_whole_container(self):
+        path = self.dir / "container.bin"
+        path.write_bytes(b"0123456789")
+        with mock.patch.object(Path, "read_bytes",
+                               side_effect=AssertionError("whole-file read")):
+            data = package._read_member({
+                "path": path,
+                "offset": 2,
+                "length": 4,
+                "source_file": "container.bin",
+            })
+        self.assertEqual(data, b"2345")
+
+    def test_mapped_member_short_read_is_refused(self):
+        path = self.dir / "short-container.bin"
+        path.write_bytes(b"0123")
+        with self.assertRaises(package.PackageError) as caught:
+            package._read_member({
+                "path": path,
+                "offset": 2,
+                "length": 4,
+                "source_file": "short-container.bin",
+            })
+        self.assertIn("member extraction past end", str(caught.exception))
 
     def test_verify_detects_tampered_artifact(self):
         out = self.dir / "out"
@@ -545,6 +717,20 @@ class ReferenceImageTests(unittest.TestCase):
         out, report = self._build("NV_RS_GP100_410006_VBIOS",
                                   EXPECTED_410006_SHA, "86.00.41.00.06")
         self.assertTrue(report["summary"]["all_reference_matches"])
+
+    def test_verify_preserves_recorded_opt_in_for_reference_image(self):
+        path = os.environ.get("NV_RS_GP100_410006_VBIOS")
+        if not path:
+            self.skipTest("set NV_RS_GP100_410006_VBIOS")
+        out = self.dir / "opt-in-reference"
+        proc = run("build", "--vbios", path, "--out", out, "--policy",
+                   "--accept-unverified-image")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads((out / "report.json").read_text())
+        self.assertEqual(report["support"]["status"], "reference-image")
+        self.assertTrue(report["options"]["accept_unverified_image"])
+        proc = run("verify", "--vbios", path, "--out", out)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_reference_86_00_3A_00_03(self):
         out, report = self._build("NV_RS_GP100_3A0003_VBIOS",
