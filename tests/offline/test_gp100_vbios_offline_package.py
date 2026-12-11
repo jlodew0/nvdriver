@@ -151,6 +151,7 @@ class SyntheticPackageTests(unittest.TestCase):
     def test_therm_report_carries_full_channel_mask(self):
         rom = bytearray(self.rom.read_bytes())
         rom[0x523] = 33  # channel count including slot 32
+        rom[0x533:0x5C9] = bytes(0x5C9 - 0x533)  # clear rows 2..31
         row = 0x520 + 9 + 32 * 5
         rom[row:row + 5] = bytes([1, 0, 0, 0, 1])
         path = self.dir / "mask.rom"
@@ -312,6 +313,84 @@ class SyntheticPackageTests(unittest.TestCase):
         after = {p.name: p.read_bytes() for p in out.iterdir() if p.is_file()}
         self.assertEqual(after, before)
         self.assertEqual(list(self.dir.glob(".gp100-*")), [])
+
+    def _package_inputs(self, include_policy=False):
+        report, artifacts = package.build_records(
+            self.rom.read_bytes(), filename=str(self.rom),
+            include_policy=include_policy, accept_unverified=True)
+        return report, artifacts
+
+    def test_install_cancel_after_replace_before_bookkeeping_recovers(self):
+        out = self._build(self.dir / "out")
+        before = {p.name: p.read_bytes() for p in out.iterdir() if p.is_file()}
+        report, artifacts = self._package_inputs()
+        real_replace = package.os.replace
+        calls = 0
+        entries = len(list(out.iterdir()))
+
+        def cancel_once(src, dst):
+            nonlocal calls
+            calls += 1
+            if calls == entries + 1:  # first staged install replace
+                real_replace(src, dst)
+                raise KeyboardInterrupt
+            return real_replace(src, dst)
+
+        with mock.patch.object(package.os, "replace", side_effect=cancel_once):
+            with self.assertRaises(KeyboardInterrupt):
+                package._install_package(out, artifacts, report, True)
+        after = {p.name: p.read_bytes() for p in out.iterdir() if p.is_file()}
+        self.assertEqual(after, before)
+        self.assertEqual(list(self.dir.glob(".gp100-*")), [])
+
+    def test_install_cancel_after_backup_replace_recovers(self):
+        out = self._build(self.dir / "out")
+        before = {p.name: p.read_bytes() for p in out.iterdir() if p.is_file()}
+        report, artifacts = self._package_inputs()
+        real_replace = package.os.replace
+        calls = 0
+
+        def cancel_once(src, dst):
+            nonlocal calls
+            calls += 1
+            if calls == 2:  # second prior-package move, before any bookkeeping
+                real_replace(src, dst)
+                raise KeyboardInterrupt
+            return real_replace(src, dst)
+
+        with mock.patch.object(package.os, "replace", side_effect=cancel_once):
+            with self.assertRaises(KeyboardInterrupt):
+                package._install_package(out, artifacts, report, True)
+        after = {p.name: p.read_bytes() for p in out.iterdir() if p.is_file()}
+        self.assertEqual(after, before)
+        self.assertEqual(list(self.dir.glob(".gp100-*")), [])
+
+    def test_install_rollback_failure_keeps_backup_and_reports_path(self):
+        out = self._build(self.dir / "out")
+        before = {p.name: p.read_bytes() for p in out.iterdir() if p.is_file()}
+        report, artifacts = self._package_inputs()
+        real_replace = package.os.replace
+        calls = 0
+        entries = len(list(out.iterdir()))
+
+        def fail_install_and_restore(src, dst):
+            nonlocal calls
+            calls += 1
+            if calls == entries + 1:
+                raise OSError("injected install failure")
+            if calls > entries + 1:
+                raise OSError("injected restore failure")
+            return real_replace(src, dst)
+
+        with mock.patch.object(package.os, "replace",
+                               side_effect=fail_install_and_restore):
+            with self.assertRaises(package.PackageError) as caught:
+                package._install_package(out, artifacts, report, True)
+        self.assertIn("backup retained at", str(caught.exception))
+        backups = list(self.dir.glob(".gp100-backup-*"))
+        self.assertEqual(len(backups), 1)
+        kept = {p.name: p.read_bytes() for p in backups[0].iterdir()}
+        self.assertEqual(kept, before)
 
     def test_force_preflights_all_output_entries_before_deleting(self):
         out = self.dir / "out"
@@ -690,6 +769,55 @@ class SyntheticPackageTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 2)
         self.assertIn("it is a directory", proc.stderr)
 
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires os.mkfifo")
+    def test_compare_refuses_fifo_report_destination(self):
+        out = self._build(self.dir / "out", "--policy")
+        fifo = self.dir / "report.fifo"
+        os.mkfifo(fifo)
+        proc = self._compare(out, "--policy", report=fifo)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("not a regular file", proc.stderr)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires os.mkfifo")
+    def test_compare_refuses_fifo_member_manifest(self):
+        out = self._build(self.dir / "out", "--policy")
+        fifo = self.dir / "manifest.fifo"
+        os.mkfifo(fifo)
+        proc = self._compare(out, "--policy", "--members-manifest", fifo)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("members manifest is not a regular file", proc.stderr)
+
+    def test_deeply_nested_manifest_is_a_controlled_error(self):
+        members = self.dir / "members"
+        members.mkdir()
+        manifest = self.dir / "deep.json"
+        manifest.write_text("[" * 100000 + "]" * 100000, encoding="utf-8")
+        proc = self._compare(members, "--members-manifest", manifest)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("cannot read members manifest", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+
+    def test_deeply_nested_report_is_a_controlled_error(self):
+        out = self._build(self.dir / "out")
+        (out / "report.json").write_text("[" * 100000 + "]" * 100000, encoding="utf-8")
+        proc = run("verify", "--vbios", self.rom, "--out", out)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("cannot read report.json", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+
+    def test_write_json_replaces_swapped_symlink_without_following(self):
+        target = self.dir / "input.bin"
+        target.write_bytes(b"do not truncate")
+        link = self.dir / "swapped.json"
+        try:
+            link.symlink_to(target)
+        except OSError as exc:
+            self.skipTest(f"symlinks unavailable: {exc}")
+        package._write_json(link, {"ok": True})
+        self.assertEqual(target.read_bytes(), b"do not truncate")
+        self.assertFalse(link.is_symlink())
+        self.assertTrue(json.loads(link.read_text())["ok"])
+
     def test_compare_reads_explicit_member_manifest_offsets(self):
         out = self._build(self.dir / "out", "--policy")
         members = self.dir / "container"
@@ -802,6 +930,29 @@ class SyntheticPackageTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(run("verify", "--vbios", self.rom, "--out", out).returncode, 0)
         self.assertEqual(list(self.dir.glob(".gp100-*")), [])
+
+    def test_force_can_replace_policy_build_with_default_build(self):
+        out = self.dir / "out"
+        self.assertEqual(run("build", "--vbios", self.rom, "--out", out,
+                             "--accept-unverified-image", "--policy").returncode, 0)
+        self.assertTrue((out / "pmgr-29.bin").is_file())
+        proc = run("build", "--vbios", self.rom, "--out", out,
+                   "--accept-unverified-image", "--force")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse((out / "pmgr-29.bin").exists())
+        self.assertEqual(run("verify", "--vbios", self.rom, "--out", out).returncode, 0)
+
+    def test_force_does_not_remove_stale_policy_alias_of_input_rom(self):
+        out = self.dir / "out"
+        out.mkdir()
+        input_rom = out / "pmgr-29.bin"
+        input_rom.write_bytes(self.rom.read_bytes())
+        before = input_rom.read_bytes()
+        proc = run("build", "--vbios", input_rom, "--out", out,
+                   "--accept-unverified-image", "--force")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("aliases the input VBIOS", proc.stderr)
+        self.assertEqual(input_rom.read_bytes(), before)
 
     def test_selftest_passes(self):
         proc = run("selftest")

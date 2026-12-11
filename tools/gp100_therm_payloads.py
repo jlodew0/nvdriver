@@ -10,7 +10,8 @@ Only fields with VBIOS provenance are written.  Fields whose source is the
 runtime Therm HAL or the firmware object ABI are left zero and listed as
 unresolved in the manifest; such a group is NOT stock-equivalent and must not
 be submitted to a real PMU.  Class 0x24 is refused: no VBIOS-derived limit
-table or field mapping is established for GP100.
+table or field mapping is established for GP100.  Only device-channel type 1
+is serialized; type-2 channel field mapping is unresolved and refused.
 
 No hardware, firmware, register or PMU access is performed.
 """
@@ -22,7 +23,8 @@ import sys
 from pathlib import Path
 
 from gp100_pmgr_payloads import (
-    PayloadError, Vbios, open_vbios, protect_output_paths, rd_u16, rd_u32, sha256)
+    PayloadError, Vbios, open_vbios, preflight_output_paths,
+    protect_output_paths, rd_u16, rd_u32, sha256)
 
 DEVICE_SLOT_STRIDE = 0x20
 DEVICE_HEADER_BYTES = 0x10
@@ -121,6 +123,13 @@ def emit_channels(channels: list[bytes]) -> bytes:
     present = [i for i, row in enumerate(channels) if row[0]]
     if not present:
         raise PayloadError("no enabled thermal channels")
+    for index, row in enumerate(channels):
+        if not row[0]:
+            continue
+        if row[0] != 1:
+            raise PayloadError(
+                f"channel {index} type {row[0]:#x}: GP100 type-2 channel field "
+                "mapping is not established; refusing to serialize")
     slots = present[-1] + 1
     out = bytearray(CHANNEL_GROUP_BYTES)
     _initialize(out, 2, 0x23, slots)
@@ -132,8 +141,7 @@ def emit_channels(channels: list[bytes]) -> bytes:
             raise PayloadError(f"channel {index} sensor {sensor} outside 4 bits")
         out[8 + index // 8] |= 1 << (index % 8)
         start = CHANNEL_HEADER_BYTES + index * CHANNEL_SLOT_STRIDE
-        # out[start + 0] stays the device-channel type 1 from row[0].
-        out[start] = row[0]
+        out[start] = row[0]  # validated device-channel type 1
         out[start + 0x1c] = sensor
         out[start + 0x24] = row[1]
         out[start + 0x25] = provider
@@ -161,7 +169,7 @@ PROVENANCE = {
     ],
     0x23: [
         {"offset": "0x00..0x0c", "source": "firmware object header: type 2, class 0x23, slot count, presence mask"},
-        {"offset": "0x30 + 0x30*i + 0x00", "source": "VBIOS P[0x48] channel row byte 0 (device channel 1)"},
+        {"offset": "0x30 + 0x30*i + 0x00", "source": "VBIOS P[0x48] channel row byte 0 (device-channel type 1; other types are refused because their mapping is unresolved)"},
         {"offset": "0x30 + 0x30*i + 0x1c", "source": "VBIOS P[0x48] channel row byte 3 (sensor index)"},
         {"offset": "0x30 + 0x30*i + 0x24", "source": "VBIOS P[0x48] channel row byte 1"},
         {"offset": "0x30 + 0x30*i + 0x25", "source": "VBIOS P[0x48] channel row byte 2 (provider)"},
@@ -213,6 +221,7 @@ def manifest(rom_path: Path, rom: bytes, vb: Vbios, blobs: dict[int, bytes]) -> 
             "Class 0x22/0x23 field positions follow the GP107 serializer and the GP100 device/channel table comparison; no captured GP100 group was compared.",
             "Runtime Therm HAL fields are zero-filled and the output is not stock-equivalent or safe to submit.",
             "Class 0x24, THERM function 3 arming and PMU/PMGR coupling remain unresolved.",
+            "Only device-channel type 1 is serialized; type-2 channel field mapping is unresolved and refused.",
         ],
     }
 
@@ -237,10 +246,9 @@ def cmd_build(args) -> int:
     vb = open_vbios(rom, args.image_base, args.legacy_size, args.extended_start)
     blobs = build(vb)
     out = Path(args.out)
-    protect_output_paths(
-        out,
-        [f"therm-{cid:02x}.bin" for cid in sorted(blobs)] + ["manifest.json"],
-        Path(args.rom))
+    names = [f"therm-{cid:02x}.bin" for cid in sorted(blobs)] + ["manifest.json"]
+    protect_output_paths(out, names, Path(args.rom))
+    preflight_output_paths(out, names)
     out.mkdir(parents=True, exist_ok=True)
     for cid, blob in sorted(blobs.items()):
         (out / f"therm-{cid:02x}.bin").write_bytes(blob)

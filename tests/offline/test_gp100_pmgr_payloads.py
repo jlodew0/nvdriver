@@ -231,6 +231,57 @@ class Gp100PmgrPayloadTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 2)
         self.assertIn("unused DCB I2C row", proc.stderr)
 
+    def test_refuses_sensor_type_without_a_serializer(self):
+        rom = bytearray(synthetic_vbios())
+        rom[0x3C4] = 3  # enabled row with no serializer
+        bad = self.dir / "sensor-type3.rom"
+        bad.write_bytes(rom)
+        out = self.dir / "out"
+        proc = run("build", "--vbios", bad, "--out", out)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("unsupported type 0x3", proc.stderr)
+        self.assertFalse(out.exists())
+
+    def test_manifest_provenance_names_the_actual_output_field_source(self):
+        proc = run("inspect", "--vbios", self.rom)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        group = next(g for g in json.loads(proc.stdout)["groups"]
+                     if g["class"] == "0x27")
+        sources = {row["offset"]: row["source"] for row in group["field_provenance"]}
+        self.assertIn("type selector", sources["input byte 0"])
+        output = sources["0x20 + 0x3f0*i + 0x0"]
+        self.assertIn("DCB I2C device row", output)
+        self.assertIn("entry byte 1", output)
+
+    def test_build_preflights_every_destination_before_writing(self):
+        out = self.dir / "out"
+        self.assertEqual(run("build", "--vbios", self.rom, "--out", out).returncode, 0)
+        manifest = (out / "manifest.json").read_bytes()
+        bins = {p.name: p.read_bytes() for p in out.glob("pmgr-*.bin")}
+        (out / "manifest.json").unlink()
+        (out / "manifest.json").mkdir()
+        proc = run("build", "--vbios", self.rom, "--out", out)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("not a regular file", proc.stderr)
+        self.assertEqual({p.name: p.read_bytes() for p in out.glob("pmgr-*.bin")}, bins)
+        (out / "manifest.json").rmdir()
+        self.assertEqual(run("build", "--vbios", self.rom, "--out", out).returncode, 0)
+        self.assertEqual((out / "manifest.json").read_bytes(), manifest)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires os.mkfifo")
+    def test_build_refuses_fifo_destination_before_writing(self):
+        out = self.dir / "out"
+        self.assertEqual(run("build", "--vbios", self.rom, "--out", out).returncode, 0)
+        bins = {p.name: p.read_bytes() for p in out.glob("pmgr-*.bin")}
+        (out / "pmgr-27.bin").unlink()
+        os.mkfifo(out / "pmgr-27.bin")
+        proc = run("build", "--vbios", self.rom, "--out", out)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("not a regular file", proc.stderr)
+        compare = {name: (out / name).read_bytes() for name in bins
+                   if name != "pmgr-27.bin"}
+        self.assertEqual(compare, {k: v for k, v in bins.items() if k != "pmgr-27.bin"})
+
     def test_refuses_short_equation_header(self):
         rom = bytearray(synthetic_vbios())
         rom[0x441] = 0  # equation header size

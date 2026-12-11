@@ -94,8 +94,11 @@ PROVENANCE = {
         ("0x00..0x0c", "E32 header; count = table count, mask derived from BIT 'P' slot 0x28"),
         ("0x0c", "constant 1 [O]"),
         ("0x10", "constant 108000 kHz, clock domain 0x17 [A]"),
-        ("0x20 + 0x3f0*i", "sensor type: VBIOS P[0x28] entry byte 0"),
-        ("type 1", "INA3221: DCB device type, constants 0x1000, and VBIOS bytes 5..12"),
+        ("input byte 0", "sensor type selector: VBIOS P[0x28] entry byte 0 (0 disabled, 1 and 2 supported)"),
+        ("0x20 + 0x3f0*i + 0x0",
+         "output type field: type 1 -> byte 0 of the referenced DCB I2C device row; "
+         "type 2 -> VBIOS P[0x28] entry byte 1"),
+        ("type 1", "INA3221: referenced DCB I2C row byte 0, constants 0x1000, and VBIOS bytes 5..12"),
         ("type 2", "VBIOS bytes 1/2/10/12 plus constants 0x1000, 0xa00007ef, 0xff [O]"),
     ],
     0x28: [
@@ -126,7 +129,7 @@ def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _canonical_path(path: Path) -> str:
+def canonical_path(path: Path) -> str:
     text = os.fspath(path)
     try:
         real = os.path.realpath(text)
@@ -135,8 +138,8 @@ def _canonical_path(path: Path) -> str:
     return os.path.normcase(os.path.abspath(real))
 
 
-def _same_path(a: Path, b: Path) -> bool:
-    if _canonical_path(a) == _canonical_path(b):
+def same_path(a: Path, b: Path) -> bool:
+    if canonical_path(a) == canonical_path(b):
         return True
     try:
         if a.exists() and b.exists():
@@ -150,10 +153,23 @@ def protect_output_paths(out: Path, names: list[str], source: Path) -> None:
     """Refuse output destinations that alias the input ROM before writing."""
     for name in names:
         dest = out / name
-        if _same_path(dest, source):
+        if same_path(dest, source):
             raise PayloadError(
                 f"refusing output destination {dest}: it aliases the input ROM "
                 f"({source})")
+
+
+def preflight_output_paths(out: Path, names: list[str]) -> None:
+    """Refuse destinations that cannot be written as regular files."""
+    for name in names:
+        dest = out / name
+        try:
+            if dest.exists() and not dest.is_file():
+                raise PayloadError(
+                    f"refusing output destination {dest}: it is not a regular file")
+        except OSError as exc:
+            raise PayloadError(
+                f"cannot inspect output destination {dest}: {exc}") from exc
 
 
 def _table_layout(rom: bytes, table: int, min_header: int, min_stride: int,
@@ -413,6 +429,9 @@ def emit_power_sensors(vb: Vbios) -> bytes:
         ty = rd_u8(vb.rom, v)
         if ty == 0:
             continue
+        if ty not in (0x01, 0x02):
+            raise PayloadError(
+                f"sensor {i} has unsupported type {ty:#x}; no serializer is established")
         mask |= 1 << i
         e = 0x20 + i * 0x3F0
         if ty == 0x01:
@@ -755,10 +774,9 @@ def cmd_build(args) -> int:
     blobs = build(vb, args.policy)
     out = Path(args.out)
     selected = ALL_GROUPS if args.policy else GROUPS
-    protect_output_paths(
-        out,
-        [f"pmgr-{g['class']:02x}.bin" for g in selected] + ["manifest.json"],
-        Path(args.vbios))
+    names = [f"pmgr-{g['class']:02x}.bin" for g in selected] + ["manifest.json"]
+    protect_output_paths(out, names, Path(args.vbios))
+    preflight_output_paths(out, names)
     out.mkdir(parents=True, exist_ok=True)
     for g in selected:
         (out / f"pmgr-{g['class']:02x}.bin").write_bytes(blobs[g["class"]])

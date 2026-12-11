@@ -116,6 +116,42 @@ class ThermPayloads(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("outside 4 bits", result.stderr)
 
+    def test_refuses_type2_channel_without_an_established_mapping(self):
+        rom = bytearray(synthetic_vbios())
+        rom[0x3CE:0x3D3] = bytes([2, 0, 1, 0, 1])  # enabled type-2 row
+        result = run(bytes(rom), "build", self._out())
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("type-2 channel field mapping is not established", result.stderr)
+
+    def test_build_preflights_every_destination_before_writing(self):
+        out = self._out()
+        self.assertEqual(run(synthetic_vbios(), "build", out).returncode, 0)
+        before = {p.name: p.read_bytes() for p in out.glob("therm-*.bin")}
+        (out / "manifest.json").unlink()
+        (out / "manifest.json").mkdir()
+        result = run(synthetic_vbios(), "build", out)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("not a regular file", result.stderr)
+        self.assertEqual({p.name: p.read_bytes() for p in out.glob("therm-*.bin")}, before)
+        (out / "manifest.json").rmdir()
+        self.assertEqual(run(synthetic_vbios(), "build", out).returncode, 0)
+        data = json.loads((out / "manifest.json").read_text())
+        self.assertEqual([g["class"] for g in data["groups"]], ["0x22", "0x23"])
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires os.mkfifo")
+    def test_build_refuses_fifo_destination_before_writing(self):
+        out = self._out()
+        self.assertEqual(run(synthetic_vbios(), "build", out).returncode, 0)
+        before = {p.name: p.read_bytes() for p in out.glob("therm-*.bin")}
+        (out / "therm-23.bin").unlink()
+        os.mkfifo(out / "therm-23.bin")
+        result = run(synthetic_vbios(), "build", out)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("not a regular file", result.stderr)
+        compare = {name: (out / name).read_bytes() for name in before
+                   if name != "therm-23.bin"}
+        self.assertEqual(compare, {k: v for k, v in before.items() if k != "therm-23.bin"})
+
     def test_refuses_non_gpu_first_device(self):
         rom = bytearray(synthetic_vbios())
         rom[0x384] = 0

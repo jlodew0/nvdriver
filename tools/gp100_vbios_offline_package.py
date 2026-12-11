@@ -118,6 +118,12 @@ EXPECTED_LENGTHS = {
     0x23: 0x3000,
 }
 
+PACKAGE_ARTIFACT_NAMES = (
+    {f"pmgr-{cid:02x}.bin" for cid in (0x2A, 0x26, 0x27, 0x28, 0x29)}
+    | {f"therm-{cid:02x}.bin" for cid in (0x22, 0x23)}
+    | {"report.json"}
+)
+
 PMGR_REQUIRED_SLOTS = {
     0x28: "power sensors",
     0x3C: "power devices",
@@ -514,7 +520,7 @@ def build_records(rom: bytes, *, filename: str = "<memory>",
     return report, artifacts
 
 
-def _validate_out(out: Path, artifacts: dict[str, bytes], force: bool) -> list[Path]:
+def _validate_out(out: Path, force: bool) -> list[Path]:
     if not out.exists():
         return []
     if not out.is_dir():
@@ -522,8 +528,7 @@ def _validate_out(out: Path, artifacts: dict[str, bytes], force: bool) -> list[P
     entries = list(out.iterdir())
     if not entries:
         return entries
-    allowed = set(artifacts) | {"report.json"}
-    unknown = sorted(p.name for p in entries if p.name not in allowed)
+    unknown = sorted(p.name for p in entries if p.name not in PACKAGE_ARTIFACT_NAMES)
     if unknown:
         raise PackageError(
             "output directory contains unrelated entries; refusing to "
@@ -540,11 +545,35 @@ def _validate_out(out: Path, artifacts: dict[str, bytes], force: bool) -> list[P
     return entries
 
 
-def _restore_backup(out: Path, backup: Path, moved: list[str]) -> list[str]:
+def _rollback_install(out: Path, backup: Path | None,
+                      original_names: set[str],
+                      install_names: list[str]) -> list[str]:
+    """Restore the previous package from whatever actually reached backup.
+
+    The backup directory is the source of truth, so an interruption after an
+    ``os.replace`` but before any in-memory bookkeeping is still recovered.
+    """
     failures: list[str] = []
-    for name in moved:
+    backup_names: set[str] = set()
+    if backup is not None:
         try:
-            os.replace(backup / name, out / name)
+            backup_names = {p.name for p in backup.iterdir()}
+        except OSError as exc:
+            return [f"cannot inspect backup {backup}: {exc}"]
+        for name in sorted(backup_names):
+            try:
+                os.replace(backup / name, out / name)
+            except OSError as exc:
+                failures.append(f"{name}: {exc}")
+        if failures:
+            return failures
+    for name in sorted(install_names):
+        if name in backup_names or name in original_names:
+            continue
+        dest = out / name
+        try:
+            if dest.exists() or dest.is_symlink():
+                dest.unlink()
         except OSError as exc:
             failures.append(f"{name}: {exc}")
     return failures
@@ -552,13 +581,17 @@ def _restore_backup(out: Path, backup: Path, moved: list[str]) -> list[str]:
 
 def _install_package(out: Path, artifacts: dict[str, bytes], report: dict,
                      force: bool) -> None:
-    """Stage a complete package, then install it with rollback on failure."""
-    entries = _validate_out(out, artifacts, force)
+    """Stage a complete package, then install it with rollback on failure or
+    cancellation. The move order is recorded on disk by the backup directory,
+    not only in memory, so a KeyboardInterrupt after a rename is recoverable.
+    """
+    entries = _validate_out(out, force)
+    original_names = {p.name for p in entries}
+    install_names = sorted(artifacts) + ["report.json"]
     out.parent.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix=".gp100-stage-", dir=out.parent))
     backup: Path | None = None
-    moved: list[str] = []
-    installed: list[str] = []
+    phase = "stage"
     try:
         try:
             for name, data in sorted(artifacts.items()):
@@ -567,42 +600,30 @@ def _install_package(out: Path, artifacts: dict[str, bytes], report: dict,
         except OSError as exc:
             raise PackageError(f"cannot stage package output: {exc}") from exc
 
-        if entries:
-            backup = Path(tempfile.mkdtemp(prefix=".gp100-backup-", dir=out.parent))
-            try:
+        try:
+            phase = "back up"
+            if entries:
+                backup = Path(tempfile.mkdtemp(prefix=".gp100-backup-", dir=out.parent))
                 for path in entries:
                     os.replace(path, backup / path.name)
-                    moved.append(path.name)
-            except OSError as exc:
-                failures = _restore_backup(out, backup, moved)
-                if failures:
-                    raise PackageError(
-                        "cannot back up prior package: "
-                        f"{exc}; could not restore: {'; '.join(failures)}; "
-                        f"backup retained at {backup}") from exc
-                shutil.rmtree(backup, ignore_errors=True)
-                raise PackageError(f"cannot back up prior package: {exc}") from exc
-
-        try:
+            phase = "install"
             out.mkdir(parents=True, exist_ok=True)
-            for name in sorted(artifacts) + ["report.json"]:
+            for name in install_names:
                 os.replace(stage / name, out / name)
-                installed.append(name)
-        except OSError as exc:
-            for name in installed:
-                try:
-                    (out / name).unlink()
-                except OSError:
-                    pass
-            failures = _restore_backup(out, backup, moved) if backup else []
+        except BaseException as exc:
+            failures = _rollback_install(out, backup, original_names, install_names)
             if failures:
+                retained = f"; backup retained at {backup}" if backup else ""
                 raise PackageError(
-                    "cannot install package output: "
-                    f"{exc}; could not restore: {'; '.join(failures)}; "
-                    f"backup retained at {backup}") from exc
+                    f"package replacement was interrupted while trying to "
+                    f"{phase}: {exc}; could not restore the previous package: "
+                    f"{'; '.join(failures)}{retained}") from exc
             if backup is not None:
                 shutil.rmtree(backup, ignore_errors=True)
-            raise PackageError(f"cannot install package output: {exc}") from exc
+            if isinstance(exc, OSError):
+                raise PackageError(
+                    f"cannot {phase} package output: {exc}") from exc
+            raise
 
         if backup is not None:
             shutil.rmtree(backup, ignore_errors=True)
@@ -617,57 +638,56 @@ def _write_report(out: Path, report: dict) -> None:
 
 
 def _write_json(path: Path, data: dict) -> None:
+    """Publish JSON by replacing a temp file, never truncating the destination.
+
+    ``os.replace`` swaps the directory entry itself, so a destination that a
+    concurrent process redirects to an input is replaced rather than followed.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(data, indent=2, sort_keys=False) + "\n"
-    with path.open("w", encoding="utf-8", newline="\n") as fh:
-        fh.write(text)
-
-
-def _canonical_path(path: Path) -> str:
-    """Absolute case-normalised real path, resolving existing symlinks."""
-    text = os.fspath(path)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     try:
-        real = os.path.realpath(text)
-    except OSError:
-        real = os.path.abspath(text)
-    return os.path.normcase(os.path.abspath(real))
-
-
-def _same_path(a: Path, b: Path) -> bool:
-    if _canonical_path(a) == _canonical_path(b):
-        return True
-    try:
-        if a.exists() and b.exists():
-            return os.path.samefile(a, b)
-    except (OSError, ValueError):
-        pass
-    return False
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def _protect_report_path(report_path: Path,
                          protected: list[tuple[str, Path | None]]) -> None:
     """Refuse a report path that aliases any read input, before writing."""
     try:
-        if report_path.exists() and report_path.is_dir():
-            raise PackageError(
-                f"refusing --report path {report_path}: it is a directory")
+        if report_path.exists():
+            if report_path.is_dir():
+                raise PackageError(
+                    f"refusing --report path {report_path}: it is a directory")
+            if not report_path.is_file():
+                raise PackageError(
+                    f"refusing --report path {report_path}: it is not a regular file")
     except OSError as exc:
         raise PackageError(f"cannot inspect --report path {report_path}: {exc}") from exc
     for label, path in protected:
         if path is None:
             continue
-        if _same_path(report_path, path):
+        if pmgr.same_path(report_path, path):
             raise PackageError(
                 f"refusing --report path {report_path}: it aliases the {label} "
                 f"({path})")
 
 
-def _protect_build_paths(out: Path, artifacts: dict[str, bytes],
-                         rom_path: Path) -> None:
+def _protect_build_paths(out: Path, rom_path: Path) -> None:
     """Refuse build destinations that alias the input VBIOS."""
-    for name in sorted(set(artifacts) | {"report.json"}):
+    for name in sorted(PACKAGE_ARTIFACT_NAMES):
         dest = out / name
-        if _same_path(dest, rom_path):
+        if pmgr.same_path(dest, rom_path):
             raise PackageError(
                 f"refusing build destination {dest}: it aliases the input VBIOS "
                 f"({rom_path})")
@@ -718,10 +738,13 @@ def _member_map(members_dir: Path, manifest_path: Path | None,
             for name in sorted(all_names)
         }
 
+    if manifest_path.exists() and not manifest_path.is_file():
+        raise PackageError(
+            f"members manifest is not a regular file: {manifest_path}")
     try:
         doc = json.loads(manifest_path.read_text(encoding="utf-8"),
                          object_pairs_hook=_reject_duplicate_keys)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
         raise PackageError(f"cannot read members manifest: {exc}") from exc
     if not isinstance(doc, dict) or doc.get("schema") != MEMBER_MAP_SCHEMA:
         raise PackageError(f"members manifest schema must be {MEMBER_MAP_SCHEMA!r}")
@@ -1113,7 +1136,7 @@ def cmd_build(args) -> int:
         rom, filename=args.vbios, include_policy=args.policy,
         accept_unverified=args.accept_unverified_image)
     out = Path(args.out)
-    _protect_build_paths(out, artifacts, Path(args.vbios))
+    _protect_build_paths(out, Path(args.vbios))
     _install_package(out, artifacts, report, args.force)
     print(f"input: {report['input']['vbios_version']} "
           f"sha256 {report['input']['sha256']} ({report['support']['status']})")
@@ -1201,7 +1224,7 @@ def cmd_verify(args) -> int:
     try:
         old = json.loads(report_path.read_text(encoding="utf-8"),
                          object_pairs_hook=_reject_duplicate_keys)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
         raise PackageError(f"cannot read report.json: {exc}") from exc
     if not isinstance(old, dict):
         raise PackageError("report.json root must be an object")

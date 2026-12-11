@@ -214,11 +214,11 @@ lengths.
 |---|---|
 | PMGR #5 (`0x2a`) | DCB I2C device type and address, derived index/count/mask, E32 header |
 | PMGR #6 (`0x26`) | BIT `'P'` `0x40` entry type and type-dependent bytes; BIT `'P'` `0x6c` device-0 maximum voltage |
-| PMGR #7 (`0x27`) | BIT `'P'` `0x28` sensor type and VBIOS bytes; DCB I2C device type for type 1; derived count/mask |
+| PMGR #7 (`0x27`) | BIT `'P'` `0x28` sensor type and VBIOS bytes; DCB I2C device type for type 1; derived count/mask. Types 1/2 serialize; type 0 stays disabled and other nonzero types are refused before setting a presence bit. |
 | PMGR #8 (`0x28`) | BIT `'P'` `0x3c` bytes 1/6/10/14/15; derived count/mask, type-2 input indices and weights |
 | PMGR #9 (`0x29`, optional) | BIT `'P'` `0x2c` policy rows, `0x4c` relationships, `0x44` empty table; derived masks |
 | THERM `0x22` | BIT `'P'` `0x14` device row type and device count |
-| THERM `0x23` | BIT `'P'` `0x48` presence mask, device-channel type, byte 1, provider and 4-bit sensor index |
+| THERM `0x23` | BIT `'P'` `0x48` presence mask, device-channel type, byte 1, provider and 4-bit sensor index. Only device-channel type 1 is serialized; type-2 channel field mapping is unresolved and refused. |
 
 ## Unknown runtime fields
 
@@ -278,22 +278,26 @@ NV_RS_GP100_4D0001_VBIOS
 They assert the input SHA256, version, `support.status = reference-image` and
 every reference record hash. Without the variables, the reference tests skip.
 
-Current local evidence for this fix branch: the package suite is 61 tests.
-On Windows it is 59 pass and 2 skip with all three reference dumps; without
-reference dumps 53 pass and 8 skip. The existing PMGR+THERM suites are 26 tests
-total, 23 pass and 3 skip. Combined Windows runs: 82 pass and 5 skip out of 87
-tests with references, and 76 pass and 11 skip without them. On a CPU-only
-Linux host the envless combined run is 78 pass and 9 skip. The original 29-test
-package suite still passes 29/29 with the reference dumps. Repository-only
+Current local evidence for this fix branch: the package suite is 71 tests.
+On Windows it is 66 pass and 5 skip with all three reference dumps; without
+reference dumps 60 pass and 11 skip. The existing PMGR+THERM suites are 33 tests
+total, 28 pass and 5 skip. Combined Windows runs: 94 pass and 10 skip out of 104
+tests with references, and 88 pass and 16 skip without them. On a CPU-only
+Linux host the envless combined run is 95 pass and 9 skip. Python 3.10 gives
+the same Windows counts. The original 29-test package suite remains part of
+the package suite and still passes with the reference dumps. Repository-only
 distribution-text checks remain separate.
 
 The suite covers: build/verify, report tamper rejection, report/input path
-aliases, 4D/41/3A reference builds, cross-version identical records,
-comparison identity, changed-byte offsets, runtime-unknown labelling, missing
-members, truncated members, manifest aliases and offsets, unknown manifest
-names, negative/oversized surface bounds, force-output preflight, build/input
-alias protection, mapped-container bounds, DCB/voltage/policy/THERM header
-refusals, version-token and duplicate-marker checks, malformed JSON/UTF-8
+aliases and nonregular destinations, 4D/41/3A reference builds, cross-version
+identical records, comparison identity, changed-byte offsets, runtime-unknown
+labelling, missing members, truncated members, manifest aliases, offsets and
+nonregular files, deeply nested JSON, unknown manifest names, negative/oversized
+surface bounds, force-output preflight including policy-to-default cleanup,
+transactional replacement with backup recovery on failure or cancellation,
+build/input and stale-artifact alias protection, mapped-container bounds,
+sensor-type and DCB/voltage/policy/THERM header refusals, THERM type-2 channel
+refusal, version-token and duplicate-marker checks, malformed JSON/UTF-8
 handling and standalone `selftest`.
 
 ## Limitations and non-claims
