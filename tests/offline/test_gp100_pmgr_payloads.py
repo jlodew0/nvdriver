@@ -192,7 +192,7 @@ class Gp100PmgrPayloadTests(unittest.TestCase):
         path = self.dir / "surface.bin"
         path.write_bytes(bytes(0x1000))
         proc = run("verify", "--vbios", self.rom, "--surface", path,
-                   "--base", "-0x30000")
+                   "--base=-0x30000")
         self.assertEqual(proc.returncode, 2)
         self.assertIn("starts before byte zero", proc.stderr)
         self.assertNotIn("identical", proc.stdout)
