@@ -10,6 +10,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 TOOL = ROOT / "tools/gp100_therm_payloads.py"
+_CREATE_NO_WINDOW = (
+    getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+)
 DEVICE_BYTES = 0x410
 CHANNEL_BYTES = 0x3000
 
@@ -52,7 +55,8 @@ def run(rom, command, out=None):
         args = [sys.executable, str(TOOL), "--rom", str(path), command]
         if out:
             args += ["--out", str(out)]
-        return subprocess.run(args, capture_output=True, text=True)
+        return subprocess.run(args, capture_output=True, text=True,
+                              creationflags=_CREATE_NO_WINDOW)
 
 
 class ThermPayloads(unittest.TestCase):

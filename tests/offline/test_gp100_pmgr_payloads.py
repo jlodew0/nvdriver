@@ -10,6 +10,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 TOOL = ROOT / "tools/gp100_pmgr_payloads.py"
+_CREATE_NO_WINDOW = (
+    getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+)
 GROUPS = {
     0x2A: ("#5", 0x01B6E0, 0x210),
     0x26: ("#6", 0x01B0D0, 0x610),
@@ -82,7 +85,8 @@ def synthetic_vbios():
 
 def run(*args, env=None):
     return subprocess.run([sys.executable, str(TOOL), *map(str, args)],
-                          capture_output=True, text=True, env=env)
+                          capture_output=True, text=True, env=env,
+                          creationflags=_CREATE_NO_WINDOW)
 
 
 class Gp100PmgrPayloadTests(unittest.TestCase):

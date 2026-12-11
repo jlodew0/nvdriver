@@ -22,6 +22,9 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 TOOL = ROOT / "tools/gp100_vbios_offline_package.py"
+_CREATE_NO_WINDOW = (
+    getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+)
 sys.path.insert(0, str(ROOT / "tools"))
 import gp100_vbios_offline_package as package  # noqa: E402
 
@@ -41,7 +44,8 @@ EXPECTED_RECORDS = {
 
 def run(*args):
     return subprocess.run([sys.executable, str(TOOL), *map(str, args)],
-                          capture_output=True, text=True)
+                          capture_output=True, text=True,
+                          creationflags=_CREATE_NO_WINDOW)
 
 
 class SyntheticPackageTests(unittest.TestCase):
@@ -69,6 +73,13 @@ class SyntheticPackageTests(unittest.TestCase):
 
     def _record(self, comparison, artifact):
         return next(r for r in comparison["records"] if r["artifact"] == artifact)
+
+    def test_launcher_creationflags_match_platform(self):
+        expected = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            if sys.platform == "win32" else 0
+        )
+        self.assertEqual(_CREATE_NO_WINDOW, expected)
 
     def test_identify_reports_supported_version_without_writing(self):
         proc = run("identify", "--vbios", self.rom)

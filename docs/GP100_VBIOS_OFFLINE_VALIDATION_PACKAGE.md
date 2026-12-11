@@ -277,11 +277,11 @@ NV_RS_GP100_4D0001_VBIOS
 They assert the input SHA256, version, `support.status = reference-image` and
 every reference record hash. Without the variables, the reference tests skip.
 
-Current local evidence for this fix branch: the package suite is 53 tests,
-52 pass and 1 skip with all three reference dumps; without reference dumps 46
+Current local evidence for this fix branch: the package suite is 54 tests,
+53 pass and 1 skip with all three reference dumps; without reference dumps 47
 pass and 7 skip. The existing PMGR+THERM suites are 20 tests total, 17 pass and
-3 skip. Combined full run: 69 pass and 4 skip out of 73 tests; combined envless:
-63 pass and 10 skip. The original 29-test package suite still passes 29/29 with
+3 skip. Combined full run: 70 pass and 4 skip out of 74 tests; combined envless:
+64 pass and 10 skip. The original 29-test package suite still passes 29/29 with
 the reference dumps. The repository-only distribution-text checks remain
 separate.
 
