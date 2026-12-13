@@ -19,14 +19,28 @@ and checks, against whichever driver owns the GPU:
   pm_*        (--test-pm-suspend) pm_test=devices + freeze/mem via rtcwake, then
               GPU/CUDA/hwmon re-verification
 
-Prints GA10X_CORE_PARITY_PASS and exits 0 only if every non-optional check passes.
-SKIP means the capability is absent (NOT_SUPPORTED, missing symbol, no PM support).
+Prints GA10X_CORE_PARITY_PASS and exits 0 only if every non-optional check passes
+for the full core scope; a bounded selection prints GA10X_CORE_PARITY_SUBSET_PASS
+with the exact phase list instead.  A FAIL stops the run immediately: no later
+GPU opens, resets, unbinds or restores follow.  SKIP means the capability is
+absent (NOT_SUPPORTED, missing symbol, no PM support).
+
+Safety contract:
+  * --bdf and --uuid are mandatory outside --child mode.  The source sysfs PCI
+    device and /proc/driver/nvidia/gpus/<bdf>/information UUID must both agree
+    with them before libcuda/libnvidia-ml is loaded.
+  * --phase selects bounded checks; the default is the read-only identity gate.
+  * The intentional Xid-31/fault phase runs only with --allow-xid31, is always
+    ordered last, and is never implied by a plain full run.
+  * Every foreground child gets the numeric --child-timeout; a timeout is a
+    stop signal, never a retry.
 """
 import argparse
 import array
 import ctypes
 import glob
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -34,6 +48,7 @@ import sys
 import tempfile
 import time
 import traceback
+import uuid as uuidlib
 
 DEFAULT_LIB_DIRS = ("/repo/target/stock-580.178.04/userspace", "/usr/lib/x86_64-linux-gnu", "/usr/lib64")
 ILLEGAL_VA = 0xDEADBEEF0000
@@ -42,9 +57,100 @@ CUDA_ERROR_NOT_SUPPORTED = 801
 NVML_NOT_SUPPORTED = 3
 NVML_FUNCTION_NOT_FOUND = 13
 
+# Ordered phase groups.  `all` is the full core-parity scope and includes the
+# intentional Xid-31 test, so it requires an explicit fault opt-in.  `fault` is
+# ordered last on purpose: after an intentional Xid-31 there are no later GPU
+# opens, resets, unbinds or restores.
+FULL_PHASES = ("identity", "nvml", "cuda", "ipc", "hwmon", "proc", "fault")
+PHASES = ("identity", "nvml", "cuda", "ipc", "hwmon", "proc", "pm", "fault")
+SYSFS_PCI = "/sys/bus/pci/devices"
+NV_PROC_GPU = "/proc/driver/nvidia/gpus"
+CHILD_TIMEOUT = 120.0
+ACTIVE_BDF = None
+ACTIVE_UUID = None
+ACTIVE_ALLOW_XID31 = False
+
 
 class Skip(Exception):
     pass
+
+
+def parse_bdf(text):
+    m = re.fullmatch(r"([0-9a-fA-F]{4}):([0-9a-fA-F]{2}):([0-9a-fA-F]{2})\.([0-7])", text or "")
+    if not m:
+        raise ValueError(f"invalid canonical BDF {text!r}; expected DDDD:BB:SS.F")
+    return tuple(int(part, 16) for part in m.groups())
+
+
+def bdf_text(parts):
+    domain, bus, slot, function = parts
+    return f"{domain:04x}:{bus:02x}:{slot:02x}.{function}"
+
+
+def nvml_bdf_text(parts):
+    domain, bus, slot, function = parts
+    return f"{domain:08x}:{bus:02x}:{slot:02x}.{function}"
+
+
+def canonical_uuid(text):
+    if not re.fullmatch(r"GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", text or ""):
+        raise ValueError(f"invalid GPU UUID {text!r}")
+    return f"GPU-{uuidlib.UUID(text[4:])}"
+
+
+def normalize_phases(values):
+    selected = []
+    for value in values or ["identity"]:
+        parts = FULL_PHASES if value == "all" else (value,)
+        for part in parts:
+            if part not in selected:
+                selected.append(part)
+    return [phase for phase in PHASES if phase in selected]
+
+
+def positive_float(text):
+    value = float(text)
+    if not value > 0:
+        raise argparse.ArgumentTypeError("must be > 0")
+    return value
+
+
+def read_text(path):
+    try:
+        with open(path, encoding="ascii") as f:
+            return f.read().strip()
+    except OSError as e:
+        raise RuntimeError(f"cannot read {path}: {e}") from e
+
+
+def proc_gpu_uuid(text):
+    for line in text.splitlines():
+        key, _, value = line.partition(":")
+        if key.strip().lower() == "gpu uuid":
+            return canonical_uuid(value.strip())
+    raise RuntimeError("no 'GPU UUID:' line in driver information")
+
+
+def check_source_identity(bdf, gpu_uuid, expect_device=None, expect_subsystem=None):
+    """Prove the BDF/UUID pair from sysfs and the bound driver *before* any
+    libcuda/libnvidia-ml load.  Nothing here opens the GPU."""
+    base = os.path.join(SYSFS_PCI, bdf)
+    vendor = int(read_text(os.path.join(base, "vendor")), 16)
+    device = int(read_text(os.path.join(base, "device")), 16)
+    if vendor != 0x10DE:
+        raise RuntimeError(f"sysfs vendor {vendor:#06x} at {bdf} != 0x10de")
+    if expect_device is not None and device != expect_device:
+        raise RuntimeError(f"sysfs device {device:#06x} at {bdf} != expected {expect_device:#06x}")
+    sub_vendor = int(read_text(os.path.join(base, "subsystem_vendor")), 16)
+    subsystem = int(read_text(os.path.join(base, "subsystem_device")), 16)
+    if expect_subsystem is not None and (sub_vendor, subsystem) != (0x10DE, expect_subsystem):
+        raise RuntimeError(
+            f"sysfs subsystem {sub_vendor:04x}:{subsystem:04x} at {bdf} != expected 10de:{expect_subsystem:04x}")
+    got_uuid = proc_gpu_uuid(read_text(os.path.join(NV_PROC_GPU, bdf, "information")))
+    if got_uuid.lower() != gpu_uuid.lower():
+        raise RuntimeError(f"driver UUID {got_uuid} at {bdf} != expected {gpu_uuid}")
+    return (f"sysfs {bdf} 10de:{device:04x} subsys {sub_vendor:04x}:{subsystem:04x} "
+            f"driver_uuid={got_uuid}")
 
 
 def pm_tmp_dir(create=False):
@@ -247,14 +353,23 @@ def sz(v):
 
 
 class Gpu:
-    """One CUDA context on device 0 plus the JIT-ed test module."""
+    """One CUDA context on the exact selected BDF/UUID plus the JIT-ed module."""
 
-    def __init__(self):
+    def __init__(self, bdf=None, gpu_uuid=None):
         self.cu = CU()
         c = self.cu
         c.call("cuInit", 0)
         self.dev = ctypes.c_int()
-        c.call("cuDeviceGet", ctypes.byref(self.dev), 0)
+        if bdf:
+            c.call("cuDeviceGetByPCIBusId", ctypes.byref(self.dev), bdf.encode())
+        else:
+            c.call("cuDeviceGet", ctypes.byref(self.dev), 0)
+        if gpu_uuid:
+            raw_uuid = (ctypes.c_ubyte * 16)()
+            c.call("cuDeviceGetUuid", raw_uuid, self.dev)
+            got_uuid = f"GPU-{uuidlib.UUID(bytes=bytes(raw_uuid))}"
+            if got_uuid.lower() != gpu_uuid.lower():
+                raise RuntimeError(f"CUDA UUID {got_uuid} != expected {gpu_uuid}")
         mj, mn = ctypes.c_int(), ctypes.c_int()
         c.call("cuDeviceGetAttribute", ctypes.byref(mj), 75, self.dev)
         c.call("cuDeviceGetAttribute", ctypes.byref(mn), 76, self.dev)
@@ -615,15 +730,25 @@ def check_vmm(g):
     return f"granularity={gran.value >> 10}KiB size={size >> 20}MiB"
 
 
-def run_child(args, timeout=120):
+def _child_extra_args(args):
+    extra = ["--bdf", ACTIVE_BDF, "--uuid", ACTIVE_UUID]
+    if args and args[0] == "rc-fault" and ACTIVE_ALLOW_XID31:
+        extra.append("--allow-xid31")
+    return extra
+
+
+def run_child(args, timeout=None):
+    if timeout is None:
+        timeout = CHILD_TIMEOUT
+    child_args = list(args) + _child_extra_args(args)
     if os.environ.get("GA10X_RAM_STAGED") == "1":
         dst = pm_tmp_dir()
         if dst:
             ld = os.path.join(dst, "ld-linux-x86-64.so.2")
             prefix = [ld, "--inhibit-cache", "--library-path", dst] if os.path.exists(ld) else []
-            cmd = prefix + [sys.executable, "-S", os.path.abspath(__file__), "--child"] + args
+            cmd = prefix + [sys.executable, "-S", os.path.abspath(__file__), "--child"] + child_args
             return subprocess.run(cmd, cwd="/tmp", capture_output=True, text=True, timeout=timeout)
-    return subprocess.run([sys.executable, os.path.abspath(__file__), "--child"] + args,
+    return subprocess.run([sys.executable, os.path.abspath(__file__), "--child"] + child_args,
                           capture_output=True, text=True, timeout=timeout)
 
 
@@ -655,7 +780,7 @@ def check_ipc(g):
 
 
 def check_rc_fault_and_recovery(g):
-    cp = run_child(["rc-fault"], timeout=180)
+    cp = run_child(["rc-fault"])
     if cp.returncode != 0 or "RC_FAULT_700" not in cp.stdout:
         raise RuntimeError(f"fault child did not get CUDA_ERROR_ILLEGAL_ADDRESS(700) cleanly: rc={cp.returncode}: {tail(cp)}")
     cp2 = run_child(["vec-add"])
@@ -696,11 +821,16 @@ class NvmlError(RuntimeError):
 
 
 class Nvml:
-    def __init__(self):
+    def __init__(self, bdf=None):
         self.lib = load_lib("libnvidia-ml.so.1")
         self.call("nvmlInit_v2")
         self.h = ctypes.c_void_p()
-        self.call("nvmlDeviceGetHandleByIndex_v2", ctypes.c_uint(0), ctypes.byref(self.h))
+        if bdf:
+            self.call("nvmlDeviceGetHandleByPciBusId_v2",
+                      nvml_bdf_text(parse_bdf(bdf)).encode(),
+                      ctypes.byref(self.h))
+        else:
+            self.call("nvmlDeviceGetHandleByIndex_v2", ctypes.c_uint(0), ctypes.byref(self.h))
 
     def raw(self, name, *a):
         return getattr(self.lib, name)(*a)
@@ -738,16 +868,25 @@ class Nvml:
         return b.value.decode() if (required or r) else None
 
 
-def check_nvml_identity(nv, st):
+def check_nvml_identity(nv, st, expect_bdf, expect_uuid, expect_device=None, expect_subsystem=None):
     name = nv.string("nvmlDeviceGetName")
     uuid = nv.string("nvmlDeviceGetUUID")
-    if not uuid.startswith("GPU-"):
-        raise RuntimeError(f"UUID {uuid!r} does not start with GPU-")
+    if canonical_uuid(uuid) != expect_uuid:
+        raise RuntimeError(f"NVML UUID {uuid} != expected {expect_uuid}")
     pci = NvmlPci()
     nv.call("nvmlDeviceGetPciInfo_v3", nv.h, ctypes.byref(pci))
-    busid = pci.busId.decode()
-    if not busid or pci.pciDeviceId & 0xFFFF != 0x10DE:
+    busid = bdf_text((pci.domain, pci.bus, pci.device, 0))
+    if busid != expect_bdf:
+        raise RuntimeError(f"NVML PCI {busid} != expected {expect_bdf}")
+    if pci.pciDeviceId & 0xFFFF != 0x10DE:
         raise RuntimeError(f"bad PCI info busId={busid!r} pciDeviceId={pci.pciDeviceId:#x}")
+    if expect_device is not None and ((pci.pciDeviceId >> 16) & 0xFFFF) != expect_device:
+        raise RuntimeError(
+            f"NVML device {pci.pciDeviceId >> 16:#06x} != expected {expect_device:#06x}")
+    if expect_subsystem is not None:
+        if ((pci.pciSubSystemId >> 16) & 0xFFFF) != expect_subsystem or (pci.pciSubSystemId & 0xFFFF) != 0x10DE:
+            raise RuntimeError(
+                f"NVML subsystem {pci.pciSubSystemId:#010x} != expected 10de:{expect_subsystem:04x}")
     b = ctypes.create_string_buffer(80)
     nv.call("nvmlSystemGetDriverVersion", b, ctypes.c_uint(80))
     drv = b.value.decode()
@@ -756,7 +895,9 @@ def check_nvml_identity(nv, st):
     gb = ctypes.create_string_buffer(80)
     if nv.opt("nvmlDeviceGetGspFirmwareVersion", nv.h, gb):
         gsp = gb.value.decode()
-    st.update(busid=busid, domain=pci.domain, bus=pci.bus, device=pci.device, nvml_name=name)
+    st.update(busid=busid, domain=pci.domain, bus=pci.bus, device=pci.device,
+              nvml_name=name, nvml_uuid=uuid, expected_bdf=expect_bdf,
+              expected_uuid=expect_uuid)
     return f"{name} {uuid} pci={busid} (dom={pci.domain:#x} bus={pci.bus:#x} dev={pci.device:#x}) drv={drv} vbios={vbios} gsp_fw={gsp}"
 
 
@@ -1073,11 +1214,11 @@ def post_resume_verify_ram(st):
     script = os.path.join(dst, "ga10x_core_parity.py")
     env = ram_staged_env(dst)
     ld_prefix = [ld, "--inhibit-cache", "--library-path", dst] if os.path.exists(ld) else []
-    cmd = ld_prefix + [py, "-S", script, "--child", "vec-add"]
-    cp = subprocess.run(cmd, cwd="/tmp", env=env, capture_output=True, text=True, timeout=60)
+    cmd = ld_prefix + [py, "-S", script, "--child", "vec-add"] + _child_extra_args(["vec-add"])
+    cp = subprocess.run(cmd, cwd="/tmp", env=env, capture_output=True, text=True, timeout=CHILD_TIMEOUT)
     if cp.returncode != 0 or "VEC_ADD_CHILD_OK" not in cp.stdout:
         raise RuntimeError(f"CUDA after resume failed rc={cp.returncode}: {tail(cp)}")
-    hwmon_cmd = ld_prefix + [py, "-S", script, "--child", "hwmon"]
+    hwmon_cmd = ld_prefix + [py, "-S", script, "--child", "hwmon"] + _child_extra_args(["hwmon"])
     cp2 = subprocess.run(hwmon_cmd, cwd="/tmp", env=env, capture_output=True, text=True, timeout=30)
     if cp2.returncode != 0 or "HWMON_CHILD_OK" not in cp2.stdout:
         raise RuntimeError(f"hwmon after resume failed rc={cp2.returncode}: {tail(cp2)}")
@@ -1164,12 +1305,12 @@ def pm_cycle(name, nv, st):
 # ----------------------------------------------------------------------------- children
 def child_main(args):
     if args.mode == "vec-add":
-        g = Gpu()
+        g = Gpu(args.bdf, args.uuid)
         vec_add_check(g, 16384)
         g.close()
         print("VEC_ADD_CHILD_OK", flush=True)
     elif args.mode == "rc-fault":
-        g = Gpu()
+        g = Gpu(args.bdf, args.uuid)
         vec_add_check(g, 4096)  # healthy before the fault
         g.launch("bad_write", 1, 1, None, u64(ILLEGAL_VA))
         rc = g.cu.raw("cuCtxSynchronize")
@@ -1181,7 +1322,7 @@ def child_main(args):
     elif args.mode == "hwmon":
         print("HWMON_CHILD_OK", check_hwmon(None, {}), flush=True)
     elif args.mode == "ipc":
-        g = Gpu()
+        g = Gpu(args.bdf, args.uuid)
         c, n = g.cu, 1024
         mh = ipc_handle_from_bytes(bytes.fromhex(args.mem_handle))
         p = ctypes.c_uint64()
@@ -1226,75 +1367,237 @@ class Runner:
         return [n for n, s, opt in self.rows if s == "FAIL" and not opt]
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--test-pm-suspend", action="store_true",
-                    help="also run pm_test=devices and freeze/mem (rtcwake) suspend cycles with post-resume checks")
-    ap.add_argument("--allow-power-limit-test", action="store_true",
-                    help="allow mutating NVML power limit round-trip test")
-    ap.add_argument("--child", dest="mode", choices=("vec-add", "hwmon", "rc-fault", "ipc"), help=argparse.SUPPRESS)
-    ap.add_argument("--mem-handle", help=argparse.SUPPRESS)
-    ap.add_argument("--evt-handle", help=argparse.SUPPRESS)
-    args = ap.parse_args()
-    if args.allow_power_limit_test:
-        os.environ["GA10X_ALLOW_POWER_LIMIT_TEST"] = "1"
-    if args.mode:
-        child_main(args)
-        return 0
-    if args.test_pm_suspend and has_9p_root_or_repo() and os.environ.get("GA10X_RAM_STAGED") != "1":
-        reexec_ram_staged()
+def run_checks(r, checks, *args):
+    """Run an ordered check group; stop immediately on the first failure."""
+    for name, fn in checks:
+        r.run(name, fn, *args)
+        if r.failed():
+            return False
+    return True
 
-    r, st = Runner(), {}
-    nv = None
-    try:
-        nv = Nvml()
-    except Exception as e:
-        r.rows.append(("nvml_init", "FAIL", False))
-        print(f"CHECK nvml_init: FAIL {type(e).__name__}: {e}", flush=True)
-    if nv:
-        for name, fn in (("nvml_identity_pci", check_nvml_identity), ("nvml_pcie", check_nvml_pcie),
-                         ("nvml_memory_bar1", check_nvml_memory), ("nvml_clocks_pstate_util", check_nvml_clocks_pstate_util),
-                         ("nvml_thermal", check_nvml_thermal), ("nvml_power_limit_roundtrip", check_nvml_power)):
-            r.run(name, fn, nv, st)
 
-    g = None
-    try:
-        g = Gpu()
-        print(f"CUDA device: {g.name} sm_{g.sm[0]}{g.sm[1]}", flush=True)
-        if nv and st.get("nvml_name") and st["nvml_name"] != g.name:
-            r.rows.append(("cuda_nvml_name", "FAIL", False))
-            print(f"CHECK cuda_nvml_name: FAIL CUDA '{g.name}' != NVML '{st['nvml_name']}'", flush=True)
-    except Exception as e:
-        r.rows.append(("cuda_context_ptx_jit", "FAIL", False))
-        print(f"CHECK cuda_context_ptx_jit: FAIL {type(e).__name__}: {e}", flush=True)
-    if g:
-        for name, fn in (("cuda_vec_add", check_vec_add), ("cuda_fp64_int32_shfl", check_fp64_int32_shfl),
-                         ("cuda_streams_pinned_events", check_streams_pinned), ("cuda_async_alloc", check_async_alloc),
-                         ("cuda_managed_advise_prefetch", check_managed), ("cuda_graph", check_graph),
-                         ("cuda_vmm", check_vmm), ("cuda_ipc", check_ipc),
-                         ("rc_xid31_illegal_address_recovery", check_rc_fault_and_recovery)):
-            r.run(name, fn, g)
-        g.close()
-
-    r.run("hwmon_nvdriver", check_hwmon, nv, st)
-    if st:
-        r.run("proc_driver_nvidia", check_proc, nv, st)
-    else:
-        r.rows.append(("proc_driver_nvidia", "FAIL", False))
-        print("CHECK proc_driver_nvidia: FAIL needs NVML identity for the PCI address", flush=True)
-
-    if args.test_pm_suspend and nv:
-        for name in ("devices", "freeze", "mem"):
-            r.run(f"pm_{name}", pm_cycle, name, nv, st)
-
+def finish(r, phases):
     bad = r.failed()
     counts = {s: sum(1 for _, x, _ in r.rows if x == s) for s in ("PASS", "FAIL", "SKIP")}
     print(f"SUMMARY: {counts}", flush=True)
     if bad:
         print(f"GA10X_CORE_PARITY_FAIL failed={','.join(bad)}", flush=True)
         return 1
-    print("GA10X_CORE_PARITY_PASS", flush=True)
+    if set(FULL_PHASES).issubset(set(phases)):
+        print("GA10X_CORE_PARITY_PASS", flush=True)
+    else:
+        print(f"GA10X_CORE_PARITY_SUBSET_PASS phases={','.join(phases)}", flush=True)
     return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--bdf",
+                    help="exact target BDF, e.g. 0000:02:00.0 (required outside --child)")
+    ap.add_argument("--uuid",
+                    help="exact target GPU UUID, e.g. GPU-... (required outside --child)")
+    ap.add_argument("--phase", action="append", choices=PHASES + ("all",),
+                    help="repeatable bounded phase; default identity only. "
+                         "'all' selects every core phase and includes the "
+                         "intentional Xid-31 test")
+    ap.add_argument("--allow-xid31", action="store_true",
+                    help="explicitly allow the intentional Xid-31/fault phase")
+    ap.add_argument("--child-timeout", type=positive_float, default=120.0,
+                    help="numeric foreground child timeout in seconds (default 120)")
+    ap.add_argument("--test-pm-suspend", action="store_true",
+                    help="also run pm_test=devices and freeze/mem (rtcwake) suspend cycles with post-resume checks")
+    ap.add_argument("--allow-power-limit-test", action="store_true",
+                    help="allow mutating NVML power limit round-trip test")
+    ap.add_argument("--expect-device", type=lambda s: int(s, 16),
+                    help="expected PCI device ID, e.g. 25b2")
+    ap.add_argument("--expect-subsystem", type=lambda s: int(s, 16),
+                    help="expected PCI subsystem device ID, e.g. 1879")
+    ap.add_argument("--expect-sm", type=int,
+                    help="fail if CUDA reports a different multiprocessor count (A400: 6)")
+    ap.add_argument("--expect-cc", metavar="MAJOR.MINOR",
+                    help="fail if CUDA reports a different compute capability (A400: 8.6)")
+    ap.add_argument("--child", dest="mode", choices=("vec-add", "hwmon", "rc-fault", "ipc"), help=argparse.SUPPRESS)
+    ap.add_argument("--mem-handle", help=argparse.SUPPRESS)
+    ap.add_argument("--evt-handle", help=argparse.SUPPRESS)
+    args = ap.parse_args()
+
+    global CHILD_TIMEOUT, ACTIVE_BDF, ACTIVE_UUID, ACTIVE_ALLOW_XID31
+    CHILD_TIMEOUT = args.child_timeout
+
+    bdf = gpu_uuid = None
+    try:
+        if args.bdf:
+            bdf = bdf_text(parse_bdf(args.bdf))
+        if args.uuid:
+            gpu_uuid = canonical_uuid(args.uuid)
+    except ValueError as e:
+        ap.error(str(e))
+    expect_cc = None
+    if args.expect_cc is not None:
+        try:
+            expect_cc = tuple(int(part) for part in args.expect_cc.split("."))
+        except ValueError:
+            ap.error("--expect-cc takes MAJOR.MINOR, e.g. 8.6")
+        if len(expect_cc) != 2:
+            ap.error("--expect-cc takes MAJOR.MINOR, e.g. 8.6")
+    args.bdf, args.uuid, args.expect_cc = bdf, gpu_uuid, expect_cc
+    ACTIVE_BDF, ACTIVE_UUID, ACTIVE_ALLOW_XID31 = bdf, gpu_uuid, args.allow_xid31
+
+    if args.mode:
+        if args.mode in ("vec-add", "rc-fault", "ipc") and not (bdf and gpu_uuid):
+            ap.error(f"--child {args.mode} requires --bdf and --uuid")
+        if args.mode == "rc-fault" and not args.allow_xid31:
+            ap.error("--child rc-fault requires --allow-xid31")
+        child_main(args)
+        return 0
+
+    if not (bdf and gpu_uuid):
+        ap.error("--bdf and --uuid are required outside --child mode")
+
+    phases = normalize_phases(args.phase)
+    if "fault" in phases and not args.allow_xid31:
+        ap.error("--phase fault (or all) requires --allow-xid31")
+    if "fault" in phases and phases[-1] != "fault":
+        ap.error("the fault phase must be last; no GPU work follows an intentional Xid-31")
+    if "pm" in phases and not args.test_pm_suspend:
+        ap.error("--phase pm requires --test-pm-suspend")
+    if args.test_pm_suspend and "pm" not in phases:
+        ap.error("--test-pm-suspend requires --phase pm")
+    if (args.expect_sm is not None or expect_cc is not None) and "cuda" not in phases:
+        ap.error("--expect-sm/--expect-cc require --phase cuda")
+    if args.allow_power_limit_test and "nvml" not in phases:
+        ap.error("--allow-power-limit-test requires --phase nvml")
+
+    if args.allow_power_limit_test:
+        os.environ["GA10X_ALLOW_POWER_LIMIT_TEST"] = "1"
+    if args.test_pm_suspend and has_9p_root_or_repo() and os.environ.get("GA10X_RAM_STAGED") != "1":
+        reexec_ram_staged()
+
+    print(f"SCOPE phases={','.join(phases)} bdf={bdf} uuid={gpu_uuid}", flush=True)
+    r, st = Runner(), {}
+
+    # Source-backed identity gate: sysfs + bound driver UUID must agree with the
+    # declared BDF/UUID before any libcuda/libnvidia-ml load.
+    r.run("identity_source", check_source_identity, bdf, gpu_uuid,
+          args.expect_device, args.expect_subsystem)
+    if r.failed():
+        return finish(r, phases)
+
+    nv = None
+    try:
+        nv = Nvml(bdf)
+    except Exception as e:
+        r.rows.append(("nvml_init", "FAIL", False))
+        print(f"CHECK nvml_init: FAIL {type(e).__name__}: {e}", flush=True)
+    if nv is None:
+        return finish(r, phases)
+
+    r.run("identity_nvml", check_nvml_identity, nv, st, bdf, gpu_uuid,
+          args.expect_device, args.expect_subsystem)
+    if r.failed():
+        return finish(r, phases)
+
+    if "nvml" in phases:
+        nv_checks = (
+            ("nvml_pcie", check_nvml_pcie),
+            ("nvml_memory_bar1", check_nvml_memory),
+            ("nvml_clocks_pstate_util", check_nvml_clocks_pstate_util),
+            ("nvml_thermal", check_nvml_thermal),
+            ("nvml_power_limit_roundtrip", check_nvml_power),
+        )
+        if not run_checks(r, nv_checks, nv, st):
+            return finish(r, phases)
+
+    def open_gpu():
+        gpu = Gpu(bdf, gpu_uuid)
+        print(f"CUDA device: {gpu.name} sm_{gpu.sm[0]}{gpu.sm[1]} sms={gpu.sm_count}", flush=True)
+        if args.expect_sm is not None:
+            st["expect_sm"] = args.expect_sm
+        if expect_cc is not None:
+            st["expect_cc"] = expect_cc
+        if st.get("nvml_name") and st["nvml_name"] != gpu.name:
+            r.rows.append(("cuda_nvml_name", "FAIL", False))
+            print(f"CHECK cuda_nvml_name: FAIL CUDA '{gpu.name}' != NVML '{st['nvml_name']}'", flush=True)
+        return gpu
+
+    def defer_cleanup(gpu):
+        if gpu is not None:
+            print("CLEANUP deferred: CUDA context left to process exit after failure; "
+                  "no reset/unbind/reopen", flush=True)
+
+    g = None
+    if any(phase in phases for phase in ("cuda", "ipc")):
+        try:
+            g = open_gpu()
+        except Exception as e:
+            r.rows.append(("cuda_context_ptx_jit", "FAIL", False))
+            print(f"CHECK cuda_context_ptx_jit: FAIL {type(e).__name__}: {e}", flush=True)
+        if g and not r.failed():
+            if "cuda" in phases:
+                r.run("cuda_device_traits", check_device_traits, g, st)
+                if not r.failed():
+                    cuda_checks = (
+                        ("cuda_vec_add", check_vec_add),
+                        ("cuda_fp64_int32_shfl", check_fp64_int32_shfl),
+                        ("cuda_streams_pinned_events", check_streams_pinned),
+                        ("cuda_async_alloc", check_async_alloc),
+                        ("cuda_managed_advise_prefetch", check_managed),
+                        ("cuda_graph", check_graph),
+                        ("cuda_vmm", check_vmm),
+                    )
+                    run_checks(r, cuda_checks, g)
+            if not r.failed() and "ipc" in phases:
+                r.run("cuda_ipc", check_ipc, g)
+        if r.failed():
+            defer_cleanup(g)
+            return finish(r, phases)
+
+    if "hwmon" in phases:
+        r.run("hwmon_nvdriver", check_hwmon, nv, st)
+        if r.failed():
+            defer_cleanup(g)
+            return finish(r, phases)
+
+    if "proc" in phases:
+        if st:
+            r.run("proc_driver_nvidia", check_proc, nv, st)
+        else:
+            r.rows.append(("proc_driver_nvidia", "FAIL", False))
+            print("CHECK proc_driver_nvidia: FAIL needs NVML identity for the PCI address", flush=True)
+        if r.failed():
+            defer_cleanup(g)
+            return finish(r, phases)
+
+    if "pm" in phases and nv:
+        for name in ("devices", "freeze", "mem"):
+            r.run(f"pm_{name}", pm_cycle, name, nv, st)
+            if r.failed():
+                defer_cleanup(g)
+                return finish(r, phases)
+
+    # The intentional Xid-31 test is always the final action: nothing opens,
+    # resets, unbinds or restores the GPU afterwards.
+    if "fault" in phases:
+        if g is None:
+            try:
+                g = open_gpu()
+            except Exception as e:
+                r.rows.append(("cuda_context_ptx_jit", "FAIL", False))
+                print(f"CHECK cuda_context_ptx_jit: FAIL {type(e).__name__}: {e}", flush=True)
+        if g and not r.failed():
+            r.run("rc_xid31_illegal_address_recovery", check_rc_fault_and_recovery, g)
+        if r.failed():
+            defer_cleanup(g)
+            return finish(r, phases)
+
+    if g:
+        try:
+            g.close()
+        except Exception as e:
+            r.rows.append(("cuda_cleanup", "FAIL", False))
+            print(f"CHECK cuda_cleanup: FAIL {type(e).__name__}: {e}", flush=True)
+
+    return finish(r, phases)
 
 
 if __name__ == "__main__":
