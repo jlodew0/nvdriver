@@ -3,8 +3,8 @@
 
 Source fixtures always run. The exact-object checks are optional: when
 NV_RS_RM_OBJECT (or an existing default path) is unavailable, only those checks
-skip. This test parses the real 32-byte NVOC_EXPORTED_METHOD_DEF records; it
-does not import or execute the Unicorn oracle.
+skip. This test imports the guarded tool module for source checks and parses
+the real 32-byte records, but it does not execute the instruction oracle.
 """
 from __future__ import annotations
 
@@ -139,8 +139,8 @@ class ExactTableGuardTest(unittest.TestCase):
                 )
 
     def test_previous_record_misbindings_are_rejected(self):
-        # The 709 report read methodId 16 bytes before pFunc; these are the
-        # adjacent mismatches. They must not become oracle targets.
+        # A prior review read methodId from the adjacent-record layout; these
+        # previous-record mismatches must not become oracle targets.
         self.assertNotEqual(self.records[0x2080E61E][0], "_nv058588rm")
         self.assertNotEqual(self.records[0x2080A61D][0], "_nv058598rm")
         self.assertNotEqual(self.records[0x2080A61F][0], "_nv058603rm")
