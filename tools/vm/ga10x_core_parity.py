@@ -7,10 +7,12 @@ libnvidia-ml.so.1 from the dynamic loader path (LD_LIBRARY_PATH, normally
 and checks, against whichever driver owns the GPU:
 
   nvml_*      NVML identity/PCI/PCIe/memory/clocks/pstate/util/fan/thermal/power
-              telemetry plus SetPowerManagementLimit round trip (original restored)
+              read-only telemetry. Power-limit mutation is refused: NVML has no
+              compare-and-set restore that can preserve another writer's update.
   cuda_*      vec_add + FP64/INT32 + warp shuffle, pinned memory + multi-stream +
               events, stream-ordered alloc, managed memory + advise + prefetch,
-              CUDA graph capture/replay/update, VMM, cross-process IPC (memory + event)
+              CUDA graph capture/replay/update and VMM. IPC memory/event handle
+              roundtrips leave a required cross-process event-ordering gap.
   traits      CUDA SM count and compute capability; asserted when --expect-sm /
               --expect-cc are given (RTX A400: 6 SMs, 8.6)
   rc_*        Xid-31 style illegal-address kernel in a child (cuCtxSynchronize must
@@ -55,6 +57,7 @@ import argparse
 import array
 import ctypes
 import glob
+import math
 import os
 import re
 import shutil
@@ -84,7 +87,7 @@ PHASES = ("identity", "nvml", "cuda", "ipc", "hwmon", "proc", "pm", "fault")
 PHASE_CHECKS = {
     "identity": ("identity_source", "identity_nvml"),
     "nvml": ("nvml_pcie", "nvml_memory_bar1", "nvml_clocks_pstate_util",
-             "nvml_thermal", "nvml_power_limit_roundtrip"),
+             "nvml_thermal", "nvml_power_telemetry"),
     "cuda": ("cuda_device_traits", "cuda_vec_add", "cuda_fp64_int32_shfl",
              "cuda_streams_pinned_events", "cuda_async_alloc",
              "cuda_managed_advise_prefetch", "cuda_graph", "cuda_vmm"),
@@ -94,7 +97,6 @@ PHASE_CHECKS = {
     "fault": ("rc_xid31_illegal_address_recovery",),
 }
 SYSFS_PCI = "/sys/bus/pci/devices"
-NV_PROC_GPU = "/proc/driver/nvidia/gpus"
 CHILD_TIMEOUT = 120.0
 PROC_TIMEOUT = 30.0
 EXIT_FAIL = 1
@@ -143,8 +145,8 @@ def normalize_phases(values):
 
 def positive_float(text):
     value = float(text)
-    if not value > 0:
-        raise argparse.ArgumentTypeError("must be > 0")
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError("must be finite and > 0")
     return value
 
 
@@ -179,7 +181,9 @@ def check_source_identity(bdf, gpu_uuid, expect_device=None, expect_subsystem=No
     if expect_subsystem is not None and (sub_vendor, subsystem) != (0x10DE, expect_subsystem):
         raise RuntimeError(
             f"sysfs subsystem {sub_vendor:04x}:{subsystem:04x} at {bdf} != expected 10de:{expect_subsystem:04x}")
-    got_uuid = proc_gpu_uuid(read_text(os.path.join(NV_PROC_GPU, bdf, "information")))
+    information = os.path.join("driver", "nvidia", "gpus", bdf, "information")
+    with ProcView(required=information) as pv:
+        got_uuid = proc_gpu_uuid(read_text(os.path.join(pv.root, information)))
     if got_uuid.lower() != gpu_uuid.lower():
         raise RuntimeError(f"driver UUID {got_uuid} at {bdf} != expected {gpu_uuid}")
     return (f"sysfs {bdf} 10de:{device:04x} subsys {sub_vendor:04x}:{subsystem:04x} "
@@ -372,8 +376,10 @@ class IpcHandle(ctypes.Structure):
 
 
 def ipc_handle_from_bytes(raw):
+    if len(raw) != ctypes.sizeof(IpcHandle):
+        raise ValueError(f"IPC handle must contain exactly {ctypes.sizeof(IpcHandle)} bytes")
     h = IpcHandle()
-    ctypes.memmove(ctypes.byref(h), raw, 64)
+    ctypes.memmove(ctypes.byref(h), raw, len(raw))
     return h
 
 
@@ -453,7 +459,7 @@ class Gpu:
         self.cu.call("cuCtxSynchronize")
 
     def close(self):
-        self.cu.raw("cuCtxDestroy_v2", self.ctx)
+        self.cu.call("cuCtxDestroy_v2", self.ctx)
 
 
 def vec_add_check(g, n=65536):
@@ -650,15 +656,20 @@ def check_managed(g):
         soft(c.raw("cuMemAdvise_v2", pa, sz(nb), 1, dev_loc), "advise READ_MOSTLY")
         soft(c.raw("cuMemAdvise_v2", pc, sz(nb), 3, dev_loc), "advise PREFERRED_LOCATION")
     else:
-        soft(c.raw("cuMemAdvise", pa, sz(nb), 1, g.dev), "advise READ_MOSTLY")
-        soft(c.raw("cuMemAdvise", pc, sz(nb), 3, g.dev), "advise PREFERRED_LOCATION")
+        if c.has("cuMemAdvise"):
+            soft(c.raw("cuMemAdvise", pa, sz(nb), 1, g.dev), "advise READ_MOSTLY")
+            soft(c.raw("cuMemAdvise", pc, sz(nb), 3, g.dev), "advise PREFERRED_LOCATION")
+        else:
+            soft(CUDA_ERROR_NOT_SUPPORTED, "advise")
     st = ctypes.c_void_p()
     c.call("cuStreamCreate", ctypes.byref(st), 1)
 
     def prefetch(p, to_dev):
         if c.has("cuMemPrefetchAsync_v2"):
             return c.raw("cuMemPrefetchAsync_v2", p, sz(nb), dev_loc if to_dev else cpu_loc, ctypes.c_uint(0), st)
-        return c.raw("cuMemPrefetchAsync", p, sz(nb), ctypes.c_int(g.dev.value if to_dev else -1), st)
+        if c.has("cuMemPrefetchAsync"):
+            return c.raw("cuMemPrefetchAsync", p, sz(nb), ctypes.c_int(g.dev.value if to_dev else -1), st)
+        return CUDA_ERROR_NOT_SUPPORTED
 
     for p in ptrs:
         soft(prefetch(p, True), "prefetch->GPU")
@@ -678,7 +689,9 @@ def check_managed(g):
     c.call("cuStreamDestroy_v2", st)
     for p in ptrs:
         g.free(p)
-    return "advise/prefetch " + (", ".join(notes) if notes else "ok")
+    if notes:
+        raise Skip("managed readback passed; required capabilities missing: " + ", ".join(notes))
+    return "advise/prefetch ok"
 
 
 def check_graph(g):
@@ -735,6 +748,8 @@ def check_graph(g):
     c.call("cuStreamDestroy_v2", st)
     for b in bufs:
         g.free(b)
+    if rc is None:
+        raise Skip("graph replay passed; required graph update unavailable")
     return note
 
 
@@ -812,7 +827,11 @@ def check_ipc(g):
         raise RuntimeError("parent did not observe the child's write through the IPC mapping")
     c.call("cuEventDestroy_v2", ev)
     g.free(d)
-    return "cuIpcGet/OpenMemHandle + Get/OpenEventHandle across child"
+    # Export/import of an already-completed event is not evidence that a
+    # consumer waits for work produced after it starts. Keep this gap required
+    # until a supervised producer/consumer handshake exercises that ordering.
+    raise Skip("IPC memory roundtrip and event handles passed; cross-process "
+               "event ordering was not exercised")
 
 
 def check_rc_fault_and_recovery(g, allow_recovery=False):
@@ -913,7 +932,11 @@ def check_nvml_identity(nv, st, expect_bdf, expect_uuid, expect_device=None, exp
         raise RuntimeError(f"NVML UUID {uuid} != expected {expect_uuid}")
     pci = NvmlPci()
     nv.call("nvmlDeviceGetPciInfo_v3", nv.h, ctypes.byref(pci))
-    busid = bdf_text((pci.domain, pci.bus, pci.device, 0))
+    raw_busid = pci.busId.decode("ascii")
+    match = re.fullmatch(r"(?:0000)?([0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7])", raw_busid)
+    if not match:
+        raise RuntimeError(f"invalid NVML PCI busId {raw_busid!r}")
+    busid = bdf_text(parse_bdf(match.group(1)))
     if busid != expect_bdf:
         raise RuntimeError(f"NVML PCI {busid} != expected {expect_bdf}")
     if pci.pciDeviceId & 0xFFFF != 0x10DE:
@@ -1009,6 +1032,8 @@ def check_nvml_thermal(nv, st):
 
 
 def check_nvml_power(nv, st, allow_mutation=False):
+    if allow_mutation:
+        raise Skip("power-limit mutation refused: concurrent restore cannot be made atomic")
     use = nv.uint("nvmlDeviceGetPowerUsage")
     mn, mx = ctypes.c_uint(), ctypes.c_uint()
     nv.call("nvmlDeviceGetPowerManagementLimitConstraints", nv.h, ctypes.byref(mn), ctypes.byref(mx))
@@ -1021,38 +1046,18 @@ def check_nvml_power(nv, st, allow_mutation=False):
     if not (0 < mn.value <= orig <= mx.value):
         raise RuntimeError(f"power {src_name} {orig} mW outside constraints [{mn.value}, {mx.value}]")
     note = f"usage={use}mW {src_name}={orig}mW constraints=[{mn.value},{mx.value}]"
-    target = max(mn.value, orig - 2000) if orig > mn.value else min(mx.value, orig + 2000)
-    if target == orig or lim is None or not allow_mutation:
-        reason = "min==max" if target == orig else ("no_pm_limit" if lim is None else "read-only")
-        return note + f" set=skipped({reason})"
-    rc = nv.raw("nvmlDeviceSetPowerManagementLimit", nv.h, ctypes.c_uint(target))
-    if rc == NVML_NOT_SUPPORTED:
-        return note + " set=NOT_SUPPORTED"
-    err = None
-    try:
-        if rc:
-            raise NvmlError("nvmlDeviceSetPowerManagementLimit", rc, "unexpected")
-        now = nv.uint("nvmlDeviceGetPowerManagementLimit")
-        if abs(now - target) > 1000:
-            raise RuntimeError(f"after set {target} mW the limit reads {now} mW")
-        note += f" set {target}mW verified"
-    except Exception as e:
-        err = e
-    finally:
-        r2 = nv.raw("nvmlDeviceSetPowerManagementLimit", nv.h, ctypes.c_uint(orig))
-        back = nv.uint("nvmlDeviceGetPowerManagementLimit")
-        if r2 or abs(back - orig) > 1000:
-            raise RuntimeError(f"FAILED TO RESTORE power limit: want {orig} mW rc={r2} got {back} mW (original error: {err})")
-    if err:
-        raise err
-    return note + f", restored {orig}mW"
+    return note + " set=skipped(read-only)"
 
 
 # ----------------------------------------------------------------------------- hwmon / procfs
-def find_hwmon():
+def find_hwmon(bdf):
+    wanted = os.path.realpath(os.path.join(SYSFS_PCI, bdf))
     for d in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
         try:
-            if open(os.path.join(d, "name")).read().strip() == "nvdriver":
+            with open(os.path.join(d, "name")) as f:
+                if f.read().strip() != "nvdriver":
+                    continue
+            if os.path.realpath(os.path.join(d, "device")) == wanted:
                 return d
         except OSError:
             pass
@@ -1075,9 +1080,12 @@ def check_device_traits(g, st):
 
 
 def check_hwmon(nv, st):
-    d = find_hwmon()
+    bdf = st.get("busid")
+    if not bdf:
+        raise RuntimeError("hwmon requires the selected GPU BDF")
+    d = find_hwmon(bdf)
     if not d:
-        raise RuntimeError("no /sys/class/hwmon/hwmon* with name == nvdriver")
+        raise RuntimeError(f"no nvdriver hwmon entry associated with {bdf}")
 
     def rd(f):
         try:
@@ -1110,11 +1118,14 @@ def check_hwmon(nv, st):
 class ProcView:
     """Yields a directory whose driver/nvidia tree shows the module's real procfs entries."""
 
+    def __init__(self, required="driver/nvidia/version"):
+        self.required = required
+
     def __enter__(self):
         self.mnt = None
         self.cleanup_required = False
         self.cleanup_error = None
-        if os.path.isfile("/proc/driver/nvidia/version"):
+        if os.path.isfile(os.path.join("/proc", self.required)):
             self.root = "/proc"
             return self
         self.mnt = tempfile.mkdtemp(prefix="procview.")
@@ -1122,16 +1133,27 @@ class ProcView:
             r = subprocess.run(["mount", "-t", "proc", "proc", self.mnt],
                                capture_output=True, text=True, timeout=PROC_TIMEOUT)
         except subprocess.TimeoutExpired as e:
-            os.rmdir(self.mnt)
-            self.mnt = None
-            raise RuntimeError(
-                f"fresh proc mount timed out after {PROC_TIMEOUT:.0f}s") from e
+            self._mount_failed(f"fresh proc mount timed out after {PROC_TIMEOUT:.0f}s", e)
+        except OSError as e:
+            self._mount_failed(f"fresh proc mount could not start: {e}", e)
         if r.returncode:
-            os.rmdir(self.mnt)
-            self.mnt = None
-            raise RuntimeError(f"/proc/driver/nvidia missing and fresh proc mount failed: {r.stderr.strip()}")
+            self._mount_failed(f"/proc/driver/nvidia missing and fresh proc mount failed: {r.stderr.strip()}")
         self.root = self.mnt
         return self
+
+    def _mount_failed(self, message, cause=None):
+        # A failed mount command may already have installed the mount. Never
+        # replace its failure with EBUSY, or retry a timed-out kernel operation.
+        try:
+            os.rmdir(self.mnt)
+        except OSError as e:
+            self.cleanup_required = True
+            self.cleanup_error = f"rmdir {self.mnt}: {e}"
+            message += (f"; CLEANUP REQUIRED: {self.cleanup_error}; external "
+                        "cleanup needed; no automatic retry/reset")
+        else:
+            self.mnt = None
+        raise RuntimeError(message) from cause
 
     def __exit__(self, exc_type, exc, tb):
         if not self.mnt:
@@ -1144,6 +1166,8 @@ class ProcView:
                 problems.append(f"umount rc={r.returncode}: {(r.stderr or '').strip()}")
         except subprocess.TimeoutExpired:
             problems.append(f"umount timed out after {PROC_TIMEOUT:.0f}s")
+        except OSError as e:
+            problems.append(f"umount could not start: {e}")
         try:
             os.rmdir(self.mnt)
         except OSError as e:
@@ -1173,10 +1197,9 @@ def check_proc(nv, st):
         gpus = sorted(os.listdir(os.path.join(base, "gpus")))
         bdf = st.get("busid", "").lower()
         bdf = bdf[-12:] if len(bdf) >= 12 else bdf
-        want = f"{st['domain']:04x}:{st['bus']:02x}:{st['device']:02x}.0" if "domain" in st else bdf
-        pick = next((g for g in gpus if g.lower() in (want, bdf)), None)
+        pick = next((g for g in gpus if g.lower() == bdf), None)
         if pick is None:
-            raise RuntimeError(f"no gpus/<bdf> dir for {want} (have {gpus})")
+            raise RuntimeError(f"no gpus/<bdf> dir for {bdf} (have {gpus})")
         with open(os.path.join(base, "gpus", pick, "power")) as f:
             power = f.read()
         if "Runtime D3 status" not in power:
@@ -1405,25 +1428,26 @@ def child_main(args):
             sys.exit(3)
         print("RC_FAULT_700", flush=True)
     elif args.mode == "hwmon":
-        print("HWMON_CHILD_OK", check_hwmon(None, {}), flush=True)
+        print("HWMON_CHILD_OK", check_hwmon(None, {"busid": args.bdf}), flush=True)
     elif args.mode == "ipc":
+        # Validate both externally supplied buffers before opening a CUDA GPU.
+        mh = ipc_handle_from_bytes(bytes.fromhex(args.mem_handle or ""))
+        eh = ipc_handle_from_bytes(bytes.fromhex(args.evt_handle or ""))
         g = Gpu(args.bdf, args.uuid)
         c, n = g.cu, 1024
-        mh = ipc_handle_from_bytes(bytes.fromhex(args.mem_handle))
         p = ctypes.c_uint64()
         c.lib.cuIpcOpenMemHandle_v2.argtypes = [
             ctypes.POINTER(ctypes.c_uint64), IpcHandle, ctypes.c_uint
         ]
         c.call("cuIpcOpenMemHandle_v2", ctypes.byref(p), mh, ctypes.c_uint(1))
-        if list(struct.unpack(f"<{n}I", g.d2h(p, n * 4))) != [i * 7 + 3 for i in range(n)]:
-            raise RuntimeError("child: IPC buffer contents differ from parent's pattern")
-        g.launch("inc_u32", n // 256, 256, None, p, ctypes.c_uint32(n))
-        g.sync()
-        eh = ipc_handle_from_bytes(bytes.fromhex(args.evt_handle))
         ev = ctypes.c_void_p()
         c.lib.cuIpcOpenEventHandle.argtypes = [ctypes.POINTER(ctypes.c_void_p), IpcHandle]
         c.call("cuIpcOpenEventHandle", ctypes.byref(ev), eh)
         c.call("cuEventSynchronize", ev)
+        if list(struct.unpack(f"<{n}I", g.d2h(p, n * 4))) != [i * 7 + 3 for i in range(n)]:
+            raise RuntimeError("child: IPC buffer contents differ from parent's pattern")
+        g.launch("inc_u32", n // 256, 256, None, p, ctypes.c_uint32(n))
+        g.sync()
         c.call("cuEventDestroy_v2", ev)
         c.call("cuIpcCloseMemHandle", p)
         g.close()
@@ -1518,7 +1542,7 @@ def main():
                     help="refused: PM/suspend is outside the bounded timeout contract "
                          "and needs a separately supervised external run")
     ap.add_argument("--allow-power-limit-test", action="store_true",
-                    help="allow mutating NVML power limit round-trip test")
+                    help="refused: power mutation needs separately supervised exclusive ownership")
     ap.add_argument("--expect-device", type=lambda s: int(s, 16),
                     help="expected PCI device ID, e.g. 25b2")
     ap.add_argument("--expect-subsystem", type=lambda s: int(s, 16),
@@ -1555,7 +1579,7 @@ def main():
     ACTIVE_BDF, ACTIVE_UUID, ACTIVE_ALLOW_XID31 = bdf, gpu_uuid, args.allow_xid31
 
     if args.mode:
-        if args.mode in ("vec-add", "rc-fault", "ipc") and not (bdf and gpu_uuid):
+        if not (bdf and gpu_uuid):
             ap.error(f"--child {args.mode} requires --bdf and --uuid")
         if args.mode == "rc-fault" and not args.allow_xid31:
             ap.error("--child rc-fault requires --allow-xid31")
@@ -1579,8 +1603,10 @@ def main():
                  "watchdog; --phase pm/--test-pm-suspend are refused here.")
     if (args.expect_sm is not None or expect_cc is not None) and "cuda" not in phases:
         ap.error("--expect-sm/--expect-cc require --phase cuda")
-    if args.allow_power_limit_test and "nvml" not in phases:
-        ap.error("--allow-power-limit-test requires --phase nvml")
+    if args.allow_power_limit_test:
+        ap.error("--allow-power-limit-test is refused: NVML cannot atomically restore "
+                 "a power limit without overwriting a concurrent writer; use a "
+                 "separately supervised exclusive run")
 
     print(f"SCOPE phases={','.join(phases)} bdf={bdf} uuid={gpu_uuid}", flush=True)
     r, st = Runner(), {}
@@ -1615,7 +1641,7 @@ def main():
         )
         if not run_checks(r, nv_checks, nv, st):
             return finish(r, phases)
-        r.run("nvml_power_limit_roundtrip", check_nvml_power, nv, st,
+        r.run("nvml_power_telemetry", check_nvml_power, nv, st,
               args.allow_power_limit_test)
         if r.failed():
             return finish(r, phases)

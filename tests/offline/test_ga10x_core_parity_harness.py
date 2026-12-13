@@ -12,6 +12,7 @@ import io
 import os
 import pathlib
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -402,7 +403,7 @@ class FaultRecovery(unittest.TestCase):
         self.assertNotIn("rc_xid31_recovery_not_run", res.out)
 
 
-class PowerOptIn(unittest.TestCase):
+class PowerMutationRefusal(unittest.TestCase):
     def setUp(self):
         self.nv = PowerNvml()
 
@@ -412,10 +413,10 @@ class PowerOptIn(unittest.TestCase):
         self.assertEqual(self.nv.set_calls, [])
         self.assertIn("read-only", text)
 
-    def test_explicit_parameter_enables_direct_roundtrip(self):
-        text = PARITY.check_nvml_power(self.nv, {}, allow_mutation=True)
-        self.assertEqual(self.nv.set_calls, [248000, 250000])
-        self.assertIn("restored 250000mW", text)
+    def test_explicit_parameter_refuses_direct_mutation(self):
+        with self.assertRaises(PARITY.Skip):
+            PARITY.check_nvml_power(self.nv, {}, allow_mutation=True)
+        self.assertEqual(self.nv.set_calls, [])
 
     def test_main_environment_alone_does_not_enable_mutation(self):
         with mock.patch.dict(os.environ, {"GA10X_ALLOW_POWER_LIMIT_TEST": "1"}):
@@ -427,15 +428,18 @@ class PowerOptIn(unittest.TestCase):
         self.assertEqual(self.nv.set_calls, [])
         self.assertIn("set=skipped(read-only)", res.out)
 
-    def test_main_cli_flag_enables_mutation_roundtrip(self):
+    def test_main_cli_flag_refuses_mutation_before_loading_nvml(self):
+        factory = mock.Mock(return_value=self.nv)
         res = run_main(
             ["--bdf", BDF, "--uuid", UUID, "--phase", "nvml",
              "--allow-power-limit-test"],
-            {"Nvml": lambda bdf=None: self.nv,
+            {"Nvml": factory,
              "check_nvml_power": PARITY.check_nvml_power})
-        self.assertEqual(res.rc, 0, res.out)
-        self.assertEqual(self.nv.set_calls, [248000, 250000])
-        self.assertIn("restored 250000mW", res.out)
+        self.assertEqual(res.rc, 2, res.out)
+        self.assertEqual(self.nv.set_calls, [])
+        self.assertEqual(FakeNvml.instances, [])
+        factory.assert_not_called()
+        self.assertIn("refused", res.err)
 
 
 class ProcViewTimeouts(unittest.TestCase):
@@ -547,7 +551,7 @@ class ChildInvocation(unittest.TestCase):
 class SourceIdentity(unittest.TestCase):
     def setUp(self):
         self.pci = os.path.join("fake-sysfs-pci", BDF)
-        self.proc = os.path.join("fake-proc-gpus", BDF)
+        self.proc = os.path.join("fake-proc", "driver", "nvidia", "gpus", BDF)
         self.files = {
             os.path.join(self.pci, "vendor"): "0x10de",
             os.path.join(self.pci, "device"): "0x25b2",
@@ -565,7 +569,8 @@ class SourceIdentity(unittest.TestCase):
         self.patches = mock.patch.multiple(
             PARITY,
             SYSFS_PCI=os.path.dirname(self.pci),
-            NV_PROC_GPU=os.path.dirname(self.proc),
+            ProcView=mock.Mock(return_value=contextlib.nullcontext(
+                types.SimpleNamespace(root="fake-proc"))),
             read_text=read_text)
         self.patches.start()
 
@@ -575,6 +580,25 @@ class SourceIdentity(unittest.TestCase):
     def test_matching_sysfs_and_driver_uuid_pass(self):
         text = PARITY.check_source_identity(BDF, UUID, 0x25B2, 0x1879)
         self.assertIn("driver_uuid=" + UUID, text)
+        PARITY.ProcView.assert_called_once_with(
+            required=os.path.join("driver", "nvidia", "gpus", BDF, "information"))
+
+    def test_source_view_cleanup_failure_stops_before_loading_nvml(self):
+        class BadCleanup:
+            root = "fake-proc"
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                raise RuntimeError("CLEANUP REQUIRED")
+
+        with mock.patch.object(PARITY, "ProcView", return_value=BadCleanup()):
+            res = run_main(["--bdf", BDF, "--uuid", UUID],
+                           {"check_source_identity": PARITY.check_source_identity})
+        self.assertEqual(res.rc, PARITY.EXIT_FAIL)
+        self.assertIn("CLEANUP REQUIRED", res.out)
+        self.assertEqual(FakeNvml.instances, [])
 
     def test_wrong_driver_uuid_fails(self):
         with self.assertRaises(RuntimeError):
@@ -587,6 +611,12 @@ class SourceIdentity(unittest.TestCase):
 
 
 class Parsing(unittest.TestCase):
+    def test_child_timeout_must_be_finite_and_positive(self):
+        for value in ("inf", "-inf", "nan", "0", "-1"):
+            with self.subTest(value=value), self.assertRaises(PARITY.argparse.ArgumentTypeError):
+                PARITY.positive_float(value)
+        self.assertEqual(PARITY.positive_float("1.25"), 1.25)
+
     def test_bdf_and_uuid_reject_non_canonical_input(self):
         self.assertEqual(PARITY.parse_bdf("0000:02:00.0"), (0, 2, 0, 0))
         with self.assertRaises(ValueError):
@@ -594,6 +624,186 @@ class Parsing(unittest.TestCase):
         self.assertEqual(PARITY.canonical_uuid(UUID), UUID)
         with self.assertRaises(ValueError):
             PARITY.canonical_uuid("GPU-not-a-uuid")
+
+
+class CleanupAndSelection(unittest.TestCase):
+    def test_normal_context_destroy_propagates_cuda_error(self):
+        gpu = PARITY.Gpu.__new__(PARITY.Gpu)
+        gpu.ctx = object()
+        gpu.cu = mock.Mock()
+        gpu.cu.call.side_effect = PARITY.CudaError("cuCtxDestroy_v2", 700, "test")
+        with self.assertRaises(PARITY.CudaError):
+            gpu.close()
+        gpu.cu.call.assert_called_once_with("cuCtxDestroy_v2", gpu.ctx)
+        gpu.cu.raw.assert_not_called()
+
+    def test_nvml_identity_preserves_a_nonzero_pci_function(self):
+        bdf = "0000:02:00.1"
+        nv = mock.Mock(h=object())
+        nv.string.side_effect = lambda name, *a, **k: {
+            "nvmlDeviceGetName": "test GPU", "nvmlDeviceGetUUID": UUID,
+            "nvmlDeviceGetVbiosVersion": "test"}[name]
+        nv.opt.return_value = False
+
+        def call(name, *args):
+            if name == "nvmlDeviceGetPciInfo_v3":
+                p = args[1]._obj
+                p.domain, p.bus, p.device = 0, 2, 0
+                p.busId = b"00000000:02:00.1"
+                p.pciDeviceId = 0x25B210DE
+                p.pciSubSystemId = 0x187910DE
+            elif name == "nvmlSystemGetDriverVersion":
+                args[0].value = b"test"
+            else:
+                raise AssertionError(name)
+
+        nv.call.side_effect = call
+        state = {}
+        PARITY.check_nvml_identity(nv, state, bdf, UUID)
+        self.assertEqual(state["busid"], bdf)
+
+    def test_hwmon_selection_uses_the_selected_device_not_first_name(self):
+        paths = ["fake-hwmon0", "fake-hwmon1"]
+        wanted = os.path.realpath(os.path.join(PARITY.SYSFS_PCI, BDF))
+        mapping = {os.path.join(paths[0], "device"): "other-gpu",
+                   os.path.join(paths[1], "device"): wanted}
+        realpath = os.path.realpath
+        with mock.patch.object(PARITY.glob, "glob", return_value=paths), \
+                mock.patch("builtins.open", mock.mock_open(read_data="nvdriver\n")), \
+                mock.patch.object(PARITY.os.path, "realpath",
+                                  side_effect=lambda p: mapping.get(p, realpath(p))):
+            self.assertEqual(PARITY.find_hwmon(BDF), paths[1])
+            self.assertIsNone(PARITY.find_hwmon("0000:03:00.0"))
+
+
+class ProcViewCorrections(unittest.TestCase):
+    def test_target_information_not_version_selects_the_existing_view(self):
+        required = os.path.join("driver", "nvidia", "gpus", BDF, "information")
+        pv = PARITY.ProcView(required=required)
+        with mock.patch.object(PARITY.os.path, "isfile", return_value=True) as exists, \
+                mock.patch.object(PARITY.subprocess, "run") as run:
+            with pv:
+                self.assertEqual(pv.root, "/proc")
+        exists.assert_called_once_with(os.path.join("/proc", required))
+        run.assert_not_called()
+
+    def test_mount_timeout_followed_by_busy_directory_preserves_both_errors(self):
+        pv = PARITY.ProcView()
+        with mock.patch.object(PARITY.os.path, "isfile", return_value=False), \
+                mock.patch.object(PARITY.tempfile, "mkdtemp", return_value="fake-mount"), \
+                mock.patch.object(PARITY.subprocess, "run",
+                                  side_effect=subprocess.TimeoutExpired("mount", 30)), \
+                mock.patch.object(PARITY.os, "rmdir", side_effect=OSError("busy")):
+            with self.assertRaises(RuntimeError) as caught:
+                pv.__enter__()
+        self.assertIn("mount timed out", str(caught.exception))
+        self.assertIn("CLEANUP REQUIRED", str(caught.exception))
+        self.assertIn("fake-mount", str(caught.exception))
+        self.assertTrue(pv.cleanup_required)
+
+    def test_umount_launch_failure_preserves_a_body_error(self):
+        pv = PARITY.ProcView()
+        pv.mnt = "fake-mount"
+        with mock.patch.object(PARITY.subprocess, "run", side_effect=OSError("missing umount")), \
+                mock.patch.object(PARITY.os, "rmdir", side_effect=OSError("busy")), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertFalse(pv.__exit__(ValueError, ValueError("original"), None))
+        self.assertIn("missing umount", err.getvalue())
+        self.assertIn("preserving original ValueError", err.getvalue())
+        self.assertTrue(pv.cleanup_required)
+
+
+class RequiredCapabilityGaps(unittest.TestCase):
+    def test_managed_advice_or_prefetch_unsupported_is_a_cleaned_up_gap(self):
+        class ManagedGpu:
+            def __init__(self, missing):
+                self.cu, self.dev = self, ctypes.c_int(0)
+                self.missing, self.buffers, self.freed = missing, [], []
+                self.stream_destroyed = False
+
+            def has(self, name):
+                return name in ("cuMemAdvise", "cuMemPrefetchAsync")
+
+            def call(self, name, *args):
+                if name == "cuMemAllocManaged":
+                    buf = ctypes.create_string_buffer(args[1].value)
+                    self.buffers.append(buf)
+                    args[0]._obj.value = ctypes.addressof(buf)
+                elif name == "cuStreamDestroy_v2":
+                    self.stream_destroyed = True
+                elif name not in ("cuStreamCreate", "cuStreamSynchronize"):
+                    raise AssertionError(name)
+
+            def raw(self, name, *args):
+                return PARITY.CUDA_ERROR_NOT_SUPPORTED if name == self.missing else 0
+
+            def launch(self, name, grid, block, stream, *args):
+                n = args[-1].value
+                if name == "vec_add":
+                    a, b, out = [(ctypes.c_float * n).from_address(p.value)
+                                 for p in args[:3]]
+                    for i in range(n):
+                        out[i] = a[i] + b[i]
+                elif name == "inc_u32":
+                    values = (ctypes.c_uint32 * n).from_address(args[0].value)
+                    for i in range(n):
+                        values[i] += 1
+                else:
+                    raise AssertionError(name)
+
+            def free(self, pointer):
+                self.freed.append(pointer.value)
+
+        for missing in ("cuMemAdvise", "cuMemPrefetchAsync", None):
+            with self.subTest(missing=missing):
+                gpu = ManagedGpu(missing)
+                if missing:
+                    with self.assertRaises(PARITY.Skip):
+                        PARITY.check_managed(gpu)
+                else:
+                    self.assertIn("ok", PARITY.check_managed(gpu))
+                self.assertEqual(len(gpu.freed), 3)
+                self.assertTrue(gpu.stream_destroyed)
+
+    def test_missing_graph_update_cleans_up_and_is_a_required_skip(self):
+        cu = mock.Mock()
+        cu.has.return_value = False
+        gpu = mock.Mock(cu=cu)
+        gpu.alloc.side_effect = [1, 2]
+        gpu.d2h.return_value = struct.pack("<1024I", *([5] * 1024))
+        with self.assertRaises(PARITY.Skip) as caught:
+            PARITY.check_graph(gpu)
+        self.assertIn("graph update unavailable", str(caught.exception))
+        self.assertEqual(gpu.free.call_args_list, [mock.call(1), mock.call(2)])
+        self.assertIn(mock.call("cuGraphExecDestroy", mock.ANY), cu.call.call_args_list)
+
+    def test_completed_ipc_event_does_not_claim_cross_process_ordering(self):
+        cu = mock.Mock()
+        gpu = mock.Mock(cu=cu)
+        gpu.alloc.return_value = 1
+        gpu.d2h.return_value = struct.pack("<1024I", *[i * 7 + 4 for i in range(1024)])
+        child = types.SimpleNamespace(returncode=0, stdout="IPC_CHILD_OK", stderr="")
+        with mock.patch.object(PARITY, "run_child", return_value=child), \
+                self.assertRaises(PARITY.Skip) as caught:
+            PARITY.check_ipc(gpu)
+        self.assertIn("ordering was not exercised", str(caught.exception))
+        gpu.free.assert_called_once_with(1)
+        self.assertIn(mock.call("cuEventDestroy_v2", mock.ANY), cu.call.call_args_list)
+
+    def test_malformed_ipc_handles_fail_before_native_copy_or_gpu_open(self):
+        for length in (0, 1, 63, 65):
+            with self.subTest(length=length), \
+                    mock.patch.object(PARITY.ctypes, "memmove") as copy:
+                with self.assertRaises(ValueError):
+                    PARITY.ipc_handle_from_bytes(bytes(length))
+                copy.assert_not_called()
+        for mem, event in (("00", "00" * 64), ("00" * 64, "00")):
+            args = types.SimpleNamespace(mode="ipc", bdf=BDF, uuid=UUID,
+                                         mem_handle=mem, evt_handle=event)
+            with mock.patch.object(PARITY, "Gpu") as gpu:
+                with self.assertRaises(ValueError):
+                    PARITY.child_main(args)
+                gpu.assert_not_called()
 
 
 if __name__ == "__main__":
