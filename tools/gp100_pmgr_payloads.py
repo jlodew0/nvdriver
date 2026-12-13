@@ -89,8 +89,8 @@ PROVENANCE = {
         ("0x06/0x08/0x0c..", "VBIOS P[0x40] entry bytes 1..25, type-dependent"),
         ("0x10 + 0x30*i + 0x1c", "maximum voltage: BIT 'P' slot 0x6c device 0 uV [O]"),
         ("type 3", "header-only placeholder retained from the earlier reference "
-                   "output; the original type-3 host fields have no verified "
-                   "wire mapping, so this row is incomplete and "
+                   "output; the wire mapping for the original type-3 "
+                   "host fields remains unresolved, so this row is incomplete and "
                    "not original-equivalent"),
     ],
     0x27: [
