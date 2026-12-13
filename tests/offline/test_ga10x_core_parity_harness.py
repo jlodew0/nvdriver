@@ -24,7 +24,11 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "tools" / "vm" / "ga10x_core_parity.py"
 
 BDF = "0000:02:00.0"
-PROC_BDF = "0000-02-00-0"
+# Windows cannot create a directory whose name contains ':' (the production
+# BDF separator), so filesystem-backed fixtures use a hyphen placeholder
+# there.  MemoryProcFixture below pins the canonical BDF and both required
+# proc paths in memory on every platform.
+FS_BDF = BDF if os.name != "nt" else "0000-02-00-0"
 UUID = "GPU-12345678-1234-1234-1234-123456789abc"
 
 CHECK_NAMES = (
@@ -478,7 +482,7 @@ class AsyncCleanup(unittest.TestCase):
 class NvmlMemoryAccounting(unittest.TestCase):
     MIB = 1 << 20
 
-    def _nv(self, total, used, free, reserved, v1_free=None):
+    def _nv(self, total, used, free, reserved, v1_free=None, v2_used=None):
         class MemoryNvml:
             h = object()
 
@@ -495,7 +499,7 @@ class NvmlMemoryAccounting(unittest.TestCase):
                 if name == "nvmlDeviceGetMemoryInfo_v2":
                     m = args[1]._obj
                     m.total = total
-                    m.used = used
+                    m.used = used if v2_used is None else v2_used
                     m.free = free
                     m.reserved = reserved
                     return True
@@ -520,6 +524,41 @@ class NvmlMemoryAccounting(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             PARITY.check_nvml_memory(
                 self._nv(8192 * self.MIB, 256 * self.MIB, 7936 * self.MIB, 257 * self.MIB), {})
+
+    def test_v2_used_above_total_fails_inside_sum_tolerance(self):
+        # v1 is self-consistent (used=total, free=0).  v2 reports one byte
+        # above total, which the one-MiB sum tolerance cannot catch.
+        with self.assertRaises(RuntimeError):
+            PARITY.check_nvml_memory(
+                self._nv(8192 * self.MIB, 8192 * self.MIB, 0, 0,
+                         v2_used=8192 * self.MIB + 1), {})
+
+
+class NvmlPcieBounds(unittest.TestCase):
+    def _check(self, gen=1, max_gen=4, width=8, max_width=8):
+        values = {
+            "nvmlDeviceGetCurrPcieLinkGeneration": gen,
+            "nvmlDeviceGetMaxPcieLinkGeneration": max_gen,
+            "nvmlDeviceGetCurrPcieLinkWidth": width,
+            "nvmlDeviceGetMaxPcieLinkWidth": max_width,
+        }
+
+        class LinkNvml:
+            def uint(self, name, required=True):
+                return values[name]
+
+        return PARITY.check_nvml_pcie(LinkNvml(), {})
+
+    def test_current_width_above_max_width_fails(self):
+        with self.assertRaises(RuntimeError):
+            self._check(width=16, max_width=8)
+
+    def test_current_width_at_or_below_max_width_passes(self):
+        self.assertIn("width=8", self._check(width=8, max_width=8))
+        self.assertIn("width=4", self._check(width=4, max_width=8))
+
+    def test_unavailable_width_preserves_unsupported_reading(self):
+        self.assertIn("width=None", self._check(width=None, max_width=8))
 
 
 class PowerMutationRefusal(unittest.TestCase):
@@ -733,6 +772,7 @@ class FaultChild(unittest.TestCase):
         out = io.StringIO()
         with mock.patch.object(PARITY, "Gpu", return_value=FakeGpu()), \
                 mock.patch.object(PARITY, "vec_add_check"), \
+                mock.patch.object(PARITY, "check_source_identity"), \
                 contextlib.redirect_stdout(out):
             try:
                 PARITY.child_main(args)
@@ -764,6 +804,42 @@ class FaultChild(unittest.TestCase):
         rc, out = self._run(1, 0)
         self.assertEqual(rc, 3)
         self.assertNotIn("RC_FAULT_700", out)
+
+
+class ChildSourceIdentityGate(unittest.TestCase):
+    def _run(self, mode, **handles):
+        args = types.SimpleNamespace(mode=mode, bdf=BDF, uuid=UUID, **handles)
+        with mock.patch.object(PARITY, "check_source_identity",
+                               side_effect=RuntimeError("source identity mismatch")) as ident, \
+                mock.patch.object(PARITY, "Gpu") as gpu:
+            with self.assertRaises(RuntimeError):
+                PARITY.child_main(args)
+        return ident, gpu
+
+    def test_vec_add_rejects_identity_before_gpu(self):
+        ident, gpu = self._run("vec-add")
+        ident.assert_called_once_with(BDF, UUID)
+        gpu.assert_not_called()
+
+    def test_rc_fault_rejects_identity_before_gpu(self):
+        ident, gpu = self._run("rc-fault")
+        ident.assert_called_once_with(BDF, UUID)
+        gpu.assert_not_called()
+
+    def test_ipc_rejects_identity_before_gpu_after_handle_validation(self):
+        ident, gpu = self._run("ipc", mem_handle="00" * 64, evt_handle="00" * 64)
+        ident.assert_called_once_with(BDF, UUID)
+        gpu.assert_not_called()
+
+    def test_ipc_invalid_handles_fail_before_identity(self):
+        args = types.SimpleNamespace(mode="ipc", bdf=BDF, uuid=UUID,
+                                     mem_handle="not-hex", evt_handle="")
+        with mock.patch.object(PARITY, "check_source_identity") as ident, \
+                mock.patch.object(PARITY, "Gpu") as gpu:
+            with self.assertRaises(ValueError):
+                PARITY.child_main(args)
+        ident.assert_not_called()
+        gpu.assert_not_called()
 
 
 class SourceIdentity(unittest.TestCase):
@@ -913,7 +989,7 @@ class ProcViewCorrections(unittest.TestCase):
         run.assert_not_called()
 
     def test_both_required_files_select_proc(self):
-        required = ("driver/nvidia/version", f"driver/nvidia/gpus/{PROC_BDF}/power")
+        required = ("driver/nvidia/version", f"driver/nvidia/gpus/{FS_BDF}/power")
         pv = PARITY.ProcView(required=required)
         with mock.patch.object(PARITY.os.path, "isfile", return_value=True) as exists, \
                 mock.patch.object(PARITY.subprocess, "run") as run:
@@ -923,7 +999,7 @@ class ProcViewCorrections(unittest.TestCase):
         run.assert_not_called()
 
     def _partial_view(self, isfile):
-        required = ("driver/nvidia/version", f"driver/nvidia/gpus/{PROC_BDF}/power")
+        required = ("driver/nvidia/version", f"driver/nvidia/gpus/{FS_BDF}/power")
         tmp = tempfile.mkdtemp(prefix="procview-partial.")
         try:
             def populate(cmd, **kwargs):
@@ -939,7 +1015,7 @@ class ProcViewCorrections(unittest.TestCase):
                 if cmd[0] != "mount":
                     return types.SimpleNamespace(returncode=0, stdout="", stderr="")
                 root = pathlib.Path(cmd[4])
-                gpu = root / "driver" / "nvidia" / "gpus" / PROC_BDF
+                gpu = root / "driver" / "nvidia" / "gpus" / FS_BDF
                 gpu.mkdir(parents=True, exist_ok=True)
                 (root / "driver" / "nvidia" / "version").write_text("NVRM version: test\n")
                 (gpu / "power").write_text("Runtime D3 status: disabled\n")
@@ -979,15 +1055,15 @@ class ProcViewCorrections(unittest.TestCase):
         tmp = tempfile.mkdtemp(prefix="procview-check.")
         try:
             base = pathlib.Path(tmp, "driver", "nvidia")
-            gpu = base / "gpus" / PROC_BDF
+            gpu = base / "gpus" / FS_BDF
             gpu.mkdir(parents=True, exist_ok=True)
             (base / "version").write_text("NVRM version: test\n")
             (gpu / "power").write_text("Runtime D3 status: disabled\n")
             with mock.patch.object(PARITY, "ProcView", return_value=contextlib.nullcontext(
                     types.SimpleNamespace(root=tmp))) as pv:
-                text = PARITY.check_proc(None, {"busid": PROC_BDF})
+                text = PARITY.check_proc(None, {"busid": FS_BDF})
             pv.assert_called_once_with(required=(
-                "driver/nvidia/version", f"driver/nvidia/gpus/{PROC_BDF}/power"))
+                "driver/nvidia/version", f"driver/nvidia/gpus/{FS_BDF}/power"))
             self.assertIn("Runtime D3 status=disabled", text)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
@@ -1016,6 +1092,46 @@ class ProcViewCorrections(unittest.TestCase):
         self.assertIn("missing umount", err.getvalue())
         self.assertIn("preserving original ValueError", err.getvalue())
         self.assertTrue(pv.cleanup_required)
+
+
+class MemoryProcFixture(unittest.TestCase):
+    """Canonical-BDF proc fixture that never creates a host filesystem path.
+
+    The production driver names the proc directory with the native BDF
+    (colons).  Windows cannot create such a directory, so this fixture serves
+    the two required files from memory and pins the canonical separator on
+    both paths.
+    """
+
+    def test_canonical_bdf_selects_both_required_paths(self):
+        bdf = "0000:02:00.1"
+        root = "memory-proc-root"
+        opened = []
+
+        def fake_open(path, *args, **kwargs):
+            opened.append(path)
+            if path.endswith("version"):
+                return io.StringIO("NVRM version: test\n")
+            if path.endswith("power"):
+                return io.StringIO("Runtime D3 status: disabled\n")
+            raise FileNotFoundError(path)
+
+        view = mock.Mock(return_value=contextlib.nullcontext(
+            types.SimpleNamespace(root=root)))
+        with mock.patch.object(PARITY, "ProcView", view), \
+                mock.patch.object(PARITY.os, "listdir", return_value=[bdf]), \
+                mock.patch("builtins.open", side_effect=fake_open):
+            text = PARITY.check_proc(None, {"busid": bdf})
+
+        view.assert_called_once_with(required=(
+            "driver/nvidia/version", f"driver/nvidia/gpus/{bdf}/power"))
+        opened_norm = [os.path.normpath(p) for p in opened]
+        self.assertIn(
+            os.path.normpath(os.path.join(root, "driver/nvidia/version")), opened_norm)
+        self.assertIn(
+            os.path.normpath(os.path.join(root, "driver", "nvidia", "gpus", bdf, "power")),
+            opened_norm)
+        self.assertIn("Runtime D3 status=disabled", text)
 
 
 class RequiredCapabilityGaps(unittest.TestCase):

@@ -1000,6 +1000,8 @@ def check_nvml_pcie(nv, st):
             raise RuntimeError(f"PCIe {k}=0")
     if vals["gen"] and vals["max_gen"] and vals["gen"] > vals["max_gen"]:
         raise RuntimeError(f"current gen {vals['gen']} > max gen {vals['max_gen']}")
+    if vals["width"] and vals["max_width"] and vals["width"] > vals["max_width"]:
+        raise RuntimeError(f"current width {vals['width']} > max width {vals['max_width']}")
     return " ".join(f"{k}={v}" for k, v in vals.items())
 
 
@@ -1013,9 +1015,11 @@ def check_nvml_memory(nv, st):
     m2.version = ctypes.sizeof(NvmlMem2) | (2 << 24)
     if nv.opt("nvmlDeviceGetMemoryInfo_v2", nv.h, ctypes.byref(m2)):
         # NVML v2 defines used as including reserved; adding reserved again
-        # double-counts it. Check only used+free against total, and if the
-        # reserved field is validated, require it not to exceed used.
-        if m2.total == 0 or m2.used + m2.free > m2.total + (1 << 20):
+        # double-counts it. Check only used+free against total (with the same
+        # one-MiB tolerance as v1), and bound used independently because a
+        # row with used=total+1 and free=0 would otherwise pass the sum.
+        if (m2.total == 0 or m2.used > m2.total
+                or m2.used + m2.free > m2.total + (1 << 20)):
             raise RuntimeError(f"inconsistent memory v2 total={m2.total} reserved={m2.reserved} used={m2.used} free={m2.free}")
         if m2.reserved > m2.used:
             raise RuntimeError(f"inconsistent memory v2 reserved={m2.reserved} > used={m2.used}")
@@ -1451,6 +1455,15 @@ def pm_cycle(name, nv, st):
 
 # ----------------------------------------------------------------------------- children
 def child_main(args):
+    mh = eh = None
+    if args.mode == "ipc":
+        # Validate both externally supplied buffers before opening a CUDA GPU.
+        mh = ipc_handle_from_bytes(bytes.fromhex(args.mem_handle or ""))
+        eh = ipc_handle_from_bytes(bytes.fromhex(args.evt_handle or ""))
+    if args.mode in ("vec-add", "rc-fault", "ipc"):
+        # Source identity must agree before libcuda is loaded.  The native UUID
+        # check inside Gpu remains as a second, post-load gate.
+        check_source_identity(args.bdf, args.uuid)
     if args.mode == "vec-add":
         g = Gpu(args.bdf, args.uuid)
         vec_add_check(g, 16384)
@@ -1476,9 +1489,6 @@ def child_main(args):
     elif args.mode == "hwmon":
         print("HWMON_CHILD_OK", check_hwmon(None, {"busid": args.bdf}), flush=True)
     elif args.mode == "ipc":
-        # Validate both externally supplied buffers before opening a CUDA GPU.
-        mh = ipc_handle_from_bytes(bytes.fromhex(args.mem_handle or ""))
-        eh = ipc_handle_from_bytes(bytes.fromhex(args.evt_handle or ""))
         g = Gpu(args.bdf, args.uuid)
         c, n = g.cu, 1024
         p = ctypes.c_uint64()
