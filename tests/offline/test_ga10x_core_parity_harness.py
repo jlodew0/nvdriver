@@ -11,6 +11,7 @@ import importlib.util
 import io
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -262,7 +263,7 @@ class TruthfulPass(unittest.TestCase):
         res = run_main([
             "--bdf", BDF, "--uuid", UUID, "--phase", "all", "--allow-xid31",
         ])
-        self.assertEqual(res.rc, 0, res.out)
+        self.assertEqual(res.rc, PARITY.EXIT_INCOMPLETE, res.out)
         self.assertIn("GA10X_CORE_PARITY_INCOMPLETE", res.out)
         self.assertIn("skipped=rc_xid31_recovery_not_run", res.out)
         self.assertNotIn("GA10X_CORE_PARITY_PASS", res.out)
@@ -273,10 +274,32 @@ class TruthfulPass(unittest.TestCase):
             ["--bdf", BDF, "--uuid", UUID, "--phase", "all", "--allow-xid31",
              "--allow-post-fault-recovery"],
             {"check_nvml_pcie": mock.Mock(side_effect=PARITY.Skip("pcie unsupported"))})
-        self.assertEqual(res.rc, 0, res.out)
+        self.assertEqual(res.rc, PARITY.EXIT_INCOMPLETE, res.out)
         self.assertIn("GA10X_CORE_PARITY_INCOMPLETE", res.out)
         self.assertIn("skipped=nvml_pcie", res.out)
         self.assertNotIn("GA10X_CORE_PARITY_PASS", res.out)
+
+    def test_subset_required_skip_is_incomplete_and_nonzero(self):
+        res = run_main(
+            ["--bdf", BDF, "--uuid", UUID, "--phase", "nvml"],
+            {"check_nvml_pcie": mock.Mock(side_effect=PARITY.Skip("pcie unsupported"))})
+        self.assertEqual(res.rc, PARITY.EXIT_INCOMPLETE, res.out)
+        self.assertIn("GA10X_CORE_PARITY_INCOMPLETE", res.out)
+        self.assertIn("skipped=nvml_pcie", res.out)
+        self.assertNotIn("GA10X_CORE_PARITY_SUBSET_PASS", res.out)
+        self.assertNotIn("GA10X_CORE_PARITY_PASS", res.out)
+
+    def test_finish_subset_missing_row_is_incomplete_and_nonzero(self):
+        r = PARITY.Runner()
+        r.rows = [(name, "PASS", False) for name in PARITY.PHASE_CHECKS["nvml"]
+                  if name != "nvml_pcie"]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = PARITY.finish(r, ["nvml"])
+        self.assertEqual(rc, PARITY.EXIT_INCOMPLETE)
+        self.assertIn("GA10X_CORE_PARITY_INCOMPLETE", out.getvalue())
+        self.assertIn("missing=nvml_pcie", out.getvalue())
+        self.assertNotIn("GA10X_CORE_PARITY_SUBSET_PASS", out.getvalue())
 
     def test_finish_requires_every_expected_row(self):
         rows = []
@@ -289,10 +312,26 @@ class TruthfulPass(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             rc = PARITY.finish(r, PARITY.FULL_PHASES)
-        self.assertEqual(rc, 0)
+        self.assertEqual(rc, PARITY.EXIT_INCOMPLETE)
         self.assertIn("GA10X_CORE_PARITY_INCOMPLETE", out.getvalue())
         self.assertIn("missing=cuda_vec_add", out.getvalue())
         self.assertNotIn("GA10X_CORE_PARITY_PASS", out.getvalue())
+
+    def test_optional_skip_remains_optional_and_counted(self):
+        rows = []
+        for phase in PARITY.FULL_PHASES:
+            for name in PARITY.PHASE_CHECKS[phase]:
+                rows.append((name, "PASS", False))
+        rows.append(("optional_probe", "SKIP", True))
+        r = PARITY.Runner()
+        r.rows = rows
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = PARITY.finish(r, PARITY.FULL_PHASES)
+        self.assertEqual(rc, 0)
+        self.assertIn("GA10X_CORE_PARITY_PASS", out.getvalue())
+        self.assertIn("optional_skips=optional_probe", out.getvalue())
+        self.assertIn("'SKIP': 1", out.getvalue())
 
 
 class FaultRecovery(unittest.TestCase):
@@ -344,11 +383,12 @@ class FaultRecovery(unittest.TestCase):
             ["--bdf", BDF, "--uuid", UUID, "--phase", "fault", "--allow-xid31"],
             {"check_rc_fault_and_recovery": PARITY.check_rc_fault_and_recovery,
              "run_child": self.fake_run, "vec_add_check": self.parent})
-        self.assertEqual(res.rc, 0, res.out)
+        self.assertEqual(res.rc, PARITY.EXIT_INCOMPLETE, res.out)
         self.assertEqual(self.calls, [["rc-fault"]])
         self.parent.assert_not_called()
         self.assertIn("rc_xid31_recovery_not_run", res.out)
-        self.assertIn("GA10X_CORE_PARITY_SUBSET_PASS", res.out)
+        self.assertIn("GA10X_CORE_PARITY_INCOMPLETE", res.out)
+        self.assertNotIn("GA10X_CORE_PARITY_SUBSET_PASS", res.out)
 
     def test_main_explicit_recovery_runs_both_checks(self):
         res = run_main(
@@ -399,6 +439,19 @@ class PowerOptIn(unittest.TestCase):
 
 
 class ProcViewTimeouts(unittest.TestCase):
+    def _fake_run(self, umount_rc=1, umount_stderr="busy", populate=True):
+        def run(cmd, **kwargs):
+            if cmd[0] == "mount":
+                if populate:
+                    root = pathlib.Path(cmd[4])
+                    gpu = root / "driver" / "nvidia" / "gpus" / "0000-02-00-0"
+                    gpu.mkdir(parents=True, exist_ok=True)
+                    (root / "driver" / "nvidia" / "version").write_text("NVRM version: test\n")
+                    (gpu / "power").write_text("Runtime D3 status: disabled\n")
+                return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+            return types.SimpleNamespace(returncode=umount_rc, stdout="", stderr=umount_stderr)
+        return run
+
     def test_mount_timeout_is_numeric_and_fails(self):
         with mock.patch.object(PARITY.os.path, "isfile", return_value=False), \
                 mock.patch.object(
@@ -409,21 +462,73 @@ class ProcViewTimeouts(unittest.TestCase):
                     pass
         self.assertEqual(run.call_args.kwargs["timeout"], PARITY.PROC_TIMEOUT)
 
-    def test_umount_timeout_is_numeric_and_does_not_hang(self):
+    def test_umount_timeout_is_numeric_and_raises_cleanup_required(self):
         tmp = tempfile.mkdtemp(prefix="procview-test.")
         try:
             pv = PARITY.ProcView()
             pv.mnt, pv.root = tmp, tmp
             with mock.patch.object(
                     PARITY.subprocess, "run",
-                    side_effect=subprocess.TimeoutExpired("umount", PARITY.PROC_TIMEOUT)) as run, \
-                    contextlib.redirect_stderr(io.StringIO()) as err:
-                pv.__exit__(None, None, None)
+                    side_effect=subprocess.TimeoutExpired("umount", PARITY.PROC_TIMEOUT)) as run:
+                with self.assertRaises(RuntimeError) as caught:
+                    pv.__exit__(None, None, None)
             self.assertEqual(run.call_args.kwargs["timeout"], PARITY.PROC_TIMEOUT)
-            self.assertIn("timed out", err.getvalue())
+            self.assertIn("CLEANUP REQUIRED", str(caught.exception))
+            self.assertIn("timed out", str(caught.exception))
+            self.assertTrue(pv.cleanup_required)
         finally:
-            if os.path.isdir(tmp):
-                os.rmdir(tmp)
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_umount_nonzero_fails_actual_check_proc(self):
+        tmp = tempfile.mkdtemp(prefix="procview-test.")
+        try:
+            with mock.patch.object(PARITY.os.path, "isfile", return_value=False), \
+                    mock.patch.object(PARITY.tempfile, "mkdtemp", return_value=tmp), \
+                    mock.patch.object(PARITY.subprocess, "run", side_effect=self._fake_run()):
+                with self.assertRaises(RuntimeError) as caught:
+                    PARITY.check_proc(None, {"busid": "0000-02-00-0"})
+            self.assertIn("CLEANUP REQUIRED", str(caught.exception))
+            self.assertIn("umount rc=1", str(caught.exception))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_body_exception_is_preserved_when_cleanup_fails(self):
+        tmp = tempfile.mkdtemp(prefix="procview-test.")
+        try:
+            with mock.patch.object(PARITY.os.path, "isfile", return_value=False), \
+                    mock.patch.object(PARITY.tempfile, "mkdtemp", return_value=tmp), \
+                    mock.patch.object(PARITY.subprocess, "run", side_effect=self._fake_run(populate=False)), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                with self.assertRaises(FileNotFoundError) as caught:
+                    with PARITY.ProcView():
+                        raise FileNotFoundError("original body failure")
+            self.assertIn("original body failure", str(caught.exception))
+            self.assertIn("CLEANUP REQUIRED", err.getvalue())
+            self.assertIn("preserving original", err.getvalue())
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_skip_body_plus_cleanup_failure_is_failure(self):
+        tmp = tempfile.mkdtemp(prefix="procview-test.")
+        try:
+            pv = PARITY.ProcView()
+            pv.mnt, pv.root = tmp, tmp
+            with mock.patch.object(PARITY.subprocess, "run", side_effect=self._fake_run(populate=False)):
+                with self.assertRaises(RuntimeError) as caught:
+                    pv.__exit__(PARITY.Skip, PARITY.Skip("capability absent"), None)
+            self.assertIn("CLEANUP REQUIRED", str(caught.exception))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_proc_cleanup_failure_stops_before_fault_gpu_open(self):
+        res = run_main(
+            ["--bdf", BDF, "--uuid", UUID, "--phase", "proc", "--phase", "fault",
+             "--allow-xid31"],
+            {"check_proc": mock.Mock(side_effect=RuntimeError("CLEANUP REQUIRED: umount rc=1"))})
+        self.assertEqual(res.rc, PARITY.EXIT_FAIL, res.out)
+        self.assertIn("GA10X_CORE_PARITY_FAIL", res.out)
+        res.mocks["check_rc_fault_and_recovery"].assert_not_called()
+        self.assertEqual(FakeGpu.instances, [])
 
 
 class ChildInvocation(unittest.TestCase):

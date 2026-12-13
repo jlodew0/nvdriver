@@ -23,12 +23,15 @@ and checks, against whichever driver owns the GPU:
               an external watchdog.
 
 Prints GA10X_CORE_PARITY_PASS and exits 0 only when the full core scope ran, every
-required check PASSed, and no required check was SKIPped.  A bounded selection
-prints GA10X_CORE_PARITY_SUBSET_PASS with the exact phase list; a full selection
-with a required SKIP or a missing required check prints
-GA10X_CORE_PARITY_INCOMPLETE and must not be called a full PASS.  A FAIL stops the
-run immediately: no later GPU opens, resets, unbinds or restores follow.  SKIP
-means the capability is absent (NOT_SUPPORTED, missing symbol, no PM support).
+required check PASSed, and no required check was SKIPped.  A full or bounded
+selection with a required SKIP or a missing required row prints
+GA10X_CORE_PARITY_INCOMPLETE and exits nonzero (2), so a foreground orchestrator
+checking only exit status cannot treat it as PASS.  A bounded selection with no
+required gap prints GA10X_CORE_PARITY_SUBSET_PASS and exits 0; optional
+NOT_SUPPORTED checks remain explicit optional skips and are counted separately.
+A FAIL stops the run immediately: no later GPU opens, resets, unbinds or restores
+follow.  SKIP means the capability is absent (NOT_SUPPORTED, missing symbol, no
+PM support).
 
 Safety contract:
   * --bdf and --uuid are mandatory outside --child mode.  The source sysfs PCI
@@ -92,6 +95,8 @@ SYSFS_PCI = "/sys/bus/pci/devices"
 NV_PROC_GPU = "/proc/driver/nvidia/gpus"
 CHILD_TIMEOUT = 120.0
 PROC_TIMEOUT = 30.0
+EXIT_FAIL = 1
+EXIT_INCOMPLETE = 2
 ACTIVE_BDF = None
 ACTIVE_UUID = None
 ACTIVE_ALLOW_XID31 = False
@@ -1087,6 +1092,8 @@ class ProcView:
 
     def __enter__(self):
         self.mnt = None
+        self.cleanup_required = False
+        self.cleanup_error = None
         if os.path.isfile("/proc/driver/nvidia/version"):
             self.root = "/proc"
             return self
@@ -1106,24 +1113,41 @@ class ProcView:
         self.root = self.mnt
         return self
 
-    def __exit__(self, *exc):
-        if self.mnt:
-            try:
-                subprocess.run(["umount", self.mnt], capture_output=True,
+    def __exit__(self, exc_type, exc, tb):
+        if not self.mnt:
+            return False
+        problems = []
+        try:
+            r = subprocess.run(["umount", self.mnt], capture_output=True,
                                text=True, timeout=PROC_TIMEOUT)
-            except subprocess.TimeoutExpired:
-                print(f"WARNING: umount {self.mnt} timed out after {PROC_TIMEOUT:.0f}s; "
-                      "leaving it for external cleanup", file=sys.stderr, flush=True)
-            try:
-                os.rmdir(self.mnt)
-            except OSError:
-                pass
+            if r.returncode:
+                problems.append(f"umount rc={r.returncode}: {(r.stderr or '').strip()}")
+        except subprocess.TimeoutExpired:
+            problems.append(f"umount timed out after {PROC_TIMEOUT:.0f}s")
+        try:
+            os.rmdir(self.mnt)
+        except OSError as e:
+            problems.append(f"rmdir {self.mnt}: {e}")
+        if problems:
+            self.cleanup_required = True
+            self.cleanup_error = "; ".join(problems)
+            msg = (f"CLEANUP REQUIRED: {self.cleanup_error}; external cleanup needed; "
+                   "no automatic retry/reset")
+            if exc_type is not None and not issubclass(exc_type, Skip):
+                # The body already failed.  Preserve that exception; the warning
+                # records the cleanup gap without masking the root cause.
+                print(f"WARNING: {msg} (preserving original {exc_type.__name__})",
+                      file=sys.stderr, flush=True)
+                return False
+            raise RuntimeError(msg) from exc
+        return False
 
 
 def check_proc(nv, st):
     with ProcView() as pv:
         base = os.path.join(pv.root, "driver/nvidia")
-        ver = open(os.path.join(base, "version")).read()
+        with open(os.path.join(base, "version")) as f:
+            ver = f.read()
         if "NVRM version" not in ver:
             raise RuntimeError(f"{base}/version lacks 'NVRM version': {ver[:200]!r}")
         gpus = sorted(os.listdir(os.path.join(base, "gpus")))
@@ -1133,7 +1157,8 @@ def check_proc(nv, st):
         pick = next((g for g in gpus if g.lower() in (want, bdf)), None)
         if pick is None:
             raise RuntimeError(f"no gpus/<bdf> dir for {want} (have {gpus})")
-        power = open(os.path.join(base, "gpus", pick, "power")).read()
+        with open(os.path.join(base, "gpus", pick, "power")) as f:
+            power = f.read()
         if "Runtime D3 status" not in power:
             raise RuntimeError(f"gpus/{pick}/power lacks 'Runtime D3 status':\n{power[:400]}")
         d3 = next(l for l in power.splitlines() if l.startswith("Runtime D3 status")).split(":", 1)[1].strip()
@@ -1422,6 +1447,7 @@ def run_checks(r, checks, *args):
 def finish(r, phases):
     bad = r.failed()
     skipped = r.skipped_required()
+    optional_skips = [n for n, s, opt in r.rows if s == "SKIP" and opt]
     expected = [name for phase in phases for name in PHASE_CHECKS.get(phase, ())]
     ran = {name for name, _, _ in r.rows}
     missing = [name for name in expected if name not in ran]
@@ -1429,18 +1455,22 @@ def finish(r, phases):
     print(f"SUMMARY: {counts}", flush=True)
     if bad:
         print(f"GA10X_CORE_PARITY_FAIL failed={','.join(bad)}", flush=True)
-        return 1
-    full = set(FULL_PHASES).issubset(set(phases))
+        return EXIT_FAIL
     attrs = []
     if skipped:
         attrs.append("skipped=" + ",".join(skipped))
     if missing:
         attrs.append("missing=" + ",".join(missing))
+    if optional_skips:
+        attrs.append("optional_skips=" + ",".join(optional_skips))
     suffix = (" " + " ".join(attrs)) if attrs else ""
-    if full and not skipped and not missing:
-        print("GA10X_CORE_PARITY_PASS", flush=True)
-    elif full:
+    if skipped or missing:
+        # A required gap is never PASS and never a zero exit, whether the scope
+        # is full or a bounded subset; a foreground orchestrator must see it.
         print(f"GA10X_CORE_PARITY_INCOMPLETE phases={','.join(phases)}{suffix}", flush=True)
+        return EXIT_INCOMPLETE
+    if set(FULL_PHASES).issubset(set(phases)):
+        print(f"GA10X_CORE_PARITY_PASS{suffix}", flush=True)
     else:
         print(f"GA10X_CORE_PARITY_SUBSET_PASS phases={','.join(phases)}{suffix}", flush=True)
     return 0
