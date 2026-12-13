@@ -24,7 +24,7 @@ from pathlib import Path
 
 from gp100_pmgr_payloads import (
     PayloadError, Vbios, open_vbios, preflight_output_paths,
-    protect_output_paths, rd_u16, rd_u32, sha256)
+    protect_output_paths, rd_u16, rd_u32, replace_output, sha256)
 
 DEVICE_SLOT_STRIDE = 0x20
 DEVICE_HEADER_BYTES = 0x10
@@ -252,10 +252,11 @@ def cmd_build(args) -> int:
     preflight_output_paths(out, names)
     out.mkdir(parents=True, exist_ok=True)
     for cid, blob in sorted(blobs.items()):
-        (out / f"therm-{cid:02x}.bin").write_bytes(blob)
+        replace_output(out / f"therm-{cid:02x}.bin", blob)
         print(f"class 0x{cid:02x}: {len(blob)} bytes sha256 {sha256(blob)}")
     data = manifest(Path(args.rom), rom, vb, blobs)
-    (out / "manifest.json").write_text(json.dumps(data, indent=2) + "\n")
+    replace_output(out / "manifest.json",
+                   (json.dumps(data, indent=2) + "\n").encode())
     print("class 0x24: refused (no VBIOS-derived limit table)")
     return 0
 

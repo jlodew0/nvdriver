@@ -19,7 +19,11 @@ its hashes and output are not the corrected source's hashes and output.
 - P100 VBIOS versions `86.00.3A.00.03`, `86.00.41.00.06` and
   `86.00.4D.00.01`.
 - PMGR unit `0x18`: records `#5` (`0x2a`), `#6` (`0x26`), `#7` (`0x27`),
-  `#8` (`0x28`) and optional `#9` (`0x29`).
+  `#8` (`0x28`) and optional `#9` (`0x29`). `#6` accepts equation types
+  3/5/6/7 and keeps type 0 disabled. Type 3 is retained as a header-only
+  placeholder: the original type-3 row has host fields whose serializer is
+  unresolved, so those fields are not emitted. That row is incomplete and no
+  original-equivalence claim is made for it.
 - THERM unit `0x14`: classes `0x22` and `0x23`.
 - THERM class `0x24` is refused: there is no VBIOS-derived table or GP100
   field mapping for it.

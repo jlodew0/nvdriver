@@ -17,6 +17,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -365,6 +366,53 @@ class SyntheticPackageTests(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(list(self.dir.glob(".gp100-*")), [])
 
+    def test_verify_refuses_while_a_cooperating_writer_lock_is_held(self):
+        out = self._build(self.dir / "locked")
+        lock = package._output_lock_path(out)
+        lock.mkdir(parents=True)
+        try:
+            proc = run("verify", "--vbios", self.rom, "--out", out)
+        finally:
+            lock.rmdir()
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("output-directory lock", proc.stderr)
+        self.assertNotIn("verify: PASS", proc.stdout)
+
+    def test_verify_rejects_report_generation_replaced_during_verification(self):
+        out = self._build(self.dir / "swapped-report")
+        original = (out / "report.json").read_bytes()
+        real = package._validate_report_claims
+
+        def replace_report(report):
+            real(report)
+            stage = out.parent / "replacement-report.tmp"
+            stage.write_bytes(original)
+            os.replace(stage, out / "report.json")
+
+        args = types.SimpleNamespace(out=str(out), vbios=str(self.rom))
+        with mock.patch.object(package, "_validate_report_claims",
+                               side_effect=replace_report):
+            with self.assertRaisesRegex(package.PackageError, "generation changed"):
+                package.cmd_verify(args)
+
+    def test_verify_rejects_completed_force_swap_of_equation_artifact(self):
+        out = self._build(self.dir / "force-swap")
+        report, artifacts = self._package_inputs()
+        swapped = dict(artifacts)
+        data = bytearray(swapped["pmgr-26.bin"])
+        data[0x30] ^= 0x01
+        swapped["pmgr-26.bin"] = bytes(data)
+        real = package._validate_report_claims
+
+        def swap(report_doc):
+            real(report_doc)
+            package._install_package(out, swapped, report, True)
+
+        args = types.SimpleNamespace(out=str(out), vbios=str(self.rom))
+        with mock.patch.object(package, "_validate_report_claims", side_effect=swap):
+            with self.assertRaises(package.PackageError):
+                package.cmd_verify(args)
+
     def test_force_refuses_unowned_or_modified_members_without_changing_them(self):
         for change in ("missing-report", "malformed-report", "modified-member"):
             with self.subTest(change=change):
@@ -688,6 +736,30 @@ class SyntheticPackageTests(unittest.TestCase):
         self.assertIsNone(data)
         self.assertEqual(length, 10)
         self.assertEqual(digest, package._sha(b"0123456789"))
+
+    def test_member_map_rejects_null_range_fields(self):
+        (self.dir / "member.bin").write_bytes(b"abcdefgh")
+        manifest = self.dir / "members.json"
+        for spec in ({"offset": None, "length": 4},
+                     {"offset": 0, "length": None},
+                     {"offset": None, "length": None}):
+            with self.subTest(spec=spec):
+                entry = dict(spec, file="member.bin")
+                manifest.write_text(json.dumps({
+                    "schema": package.MEMBER_MAP_SCHEMA,
+                    "members": {"canonical": entry}}), encoding="utf-8")
+                with self.assertRaises(package.PackageError):
+                    package._member_map(self.dir, manifest, {"canonical"})
+
+    def test_member_map_keeps_whole_file_when_range_keys_are_absent(self):
+        (self.dir / "member.bin").write_bytes(b"abcdefgh")
+        manifest = self.dir / "members.json"
+        manifest.write_text(json.dumps({
+            "schema": package.MEMBER_MAP_SCHEMA,
+            "members": {"canonical": {"file": "member.bin"}}}), encoding="utf-8")
+        resolved = package._member_map(self.dir, manifest, {"canonical"})
+        self.assertIsNone(resolved["canonical"]["offset"])
+        self.assertIsNone(resolved["canonical"]["length"])
 
     def test_verify_detects_tampered_artifact(self):
         out = self.dir / "out"

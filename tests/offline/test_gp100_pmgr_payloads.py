@@ -9,6 +9,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tools"))
+import gp100_pmgr_payloads as pmgr  # noqa: E402
+from unittest import mock  # noqa: E402
 TOOL = ROOT / "tools/gp100_pmgr_payloads.py"
 _CREATE_NO_WINDOW = (
     getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
@@ -404,6 +407,72 @@ class Gp100PmgrPayloadTests(unittest.TestCase):
                 self.assertEqual(proc.returncode, 2, proc.stderr)
                 self.assertIn("aliased output destinations", proc.stderr)
                 self.assertEqual({p.name: p.read_bytes() for p in out.iterdir()}, before)
+
+    def test_build_replaces_external_hardlink_without_modifying_it(self):
+        sentinel = b"unrelated external bytes must survive"
+        for name in ("pmgr-26.bin", "manifest.json"):
+            with self.subTest(name=name):
+                out = self.dir / f"external-{name.replace('.', '-')}"
+                out.mkdir()
+                external = self.dir / f"unrelated-{name.replace('.', '-')}.txt"
+                external.write_bytes(sentinel)
+                try:
+                    os.link(external, out / name)
+                except OSError as exc:
+                    self.skipTest(f"hardlinks unavailable: {exc}")
+                proc = run("build", "--vbios", self.rom, "--out", out)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(external.read_bytes(), sentinel)
+                self.assertNotEqual((out / name).read_bytes(), sentinel)
+
+    def test_stage_collision_does_not_unlink_foreign_file(self):
+        out = self.dir / "collision-out"
+        out.mkdir()
+        dest = out / "pmgr-26.bin"
+        dest.write_bytes(b"original destination")
+        stage = out / f".{dest.name}.4242.deadbeef.tmp"
+        stage.write_bytes(b"foreign writer sentinel")
+        with mock.patch.object(pmgr.os, "getpid", return_value=4242), \
+                mock.patch.object(pmgr.os, "urandom", return_value=b"\xde\xad\xbe\xef"), \
+                mock.patch.object(pmgr.os, "open",
+                                  side_effect=FileExistsError(17, "exists")):
+            with self.assertRaises(FileExistsError):
+                pmgr.replace_output(dest, b"new payload")
+        self.assertEqual(stage.read_bytes(), b"foreign writer sentinel")
+        self.assertEqual(dest.read_bytes(), b"original destination")
+
+    def test_refuses_unmapped_equation_type_before_marking_present(self):
+        rom = bytearray(synthetic_vbios())
+        rom[0x444] = 0xFF
+        bad = self.dir / "equation-ff.rom"
+        bad.write_bytes(rom)
+        proc = run("build", "--vbios", bad, "--out", self.dir / "out-ff")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("unsupported power-equation type 0xff", proc.stderr)
+
+    def test_zero_equation_type_remains_disabled(self):
+        rom = bytearray(synthetic_vbios())
+        rom[0x444] = 0
+        good = self.dir / "equation-zero.rom"
+        good.write_bytes(rom)
+        proc = run("build", "--vbios", good, "--out", self.dir / "out-zero")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_type3_placeholder_is_labeled_incomplete_in_provenance(self):
+        rom = bytearray(synthetic_vbios())
+        rom[0x444] = 0x03
+        good = self.dir / "equation-type3.rom"
+        good.write_bytes(rom)
+        out = self.dir / "out-type3"
+        proc = run("build", "--vbios", good, "--out", out)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        doc = json.loads((out / "manifest.json").read_text())
+        group = next(g for g in doc["groups"] if g["class"] == "0x26")
+        notes = [p["source"] for p in group["field_provenance"]
+                 if p["offset"] == "type 3"]
+        self.assertTrue(notes)
+        self.assertIn("incomplete", notes[0])
+        self.assertIn("unresolved", notes[0])
 
     def test_refuses_short_equation_header(self):
         rom = bytearray(synthetic_vbios())

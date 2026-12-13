@@ -1,6 +1,7 @@
 """Offline tests for the GP100 THERM (unit 0x14) VBIOS serializers."""
 import json
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -189,6 +190,23 @@ class ThermPayloads(unittest.TestCase):
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn("aliased output destinations", result.stderr)
                 self.assertEqual({p.name: p.read_bytes() for p in out.iterdir()}, before)
+
+    def test_build_replaces_external_hardlink_without_modifying_it(self):
+        sentinel = b"unrelated external bytes must survive"
+        for name in ("therm-22.bin", "manifest.json"):
+            with self.subTest(name=name):
+                out = self._out()
+                external = Path(tempfile.mkdtemp(prefix="therm-external.")) / "notes.txt"
+                self.addCleanup(shutil.rmtree, str(external.parent), True)
+                external.write_bytes(sentinel)
+                try:
+                    os.link(external, out / name)
+                except OSError as exc:
+                    self.skipTest(f"hardlinks unavailable: {exc}")
+                result = run(synthetic_vbios(), "build", out)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(external.read_bytes(), sentinel)
+                self.assertNotEqual((out / name).read_bytes(), sentinel)
 
     def test_refuses_non_gpu_first_device(self):
         rom = bytearray(synthetic_vbios())

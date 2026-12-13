@@ -601,13 +601,17 @@ def _validate_previous_package(out: Path, entries: list[Path]) -> None:
             raise PackageError(f"prior package artifact does not match its report: {name}")
 
 
+def _output_lock_path(out: Path) -> Path:
+    canonical = Path(pmgr.canonical_path(out))
+    key = hashlib.sha256(os.fsencode(canonical)).hexdigest()
+    return canonical.parent / f".gp100-build-{key}.lock"
+
+
 @contextmanager
 def _output_directory_lock(out: Path):
     """Refuse overlapping cooperating writers; never steal a stale lock."""
-    canonical = Path(pmgr.canonical_path(out))
-    canonical.parent.mkdir(parents=True, exist_ok=True)
-    key = hashlib.sha256(os.fsencode(canonical)).hexdigest()
-    lock = canonical.parent / f".gp100-build-{key}.lock"
+    lock = _output_lock_path(out)
+    lock.parent.mkdir(parents=True, exist_ok=True)
     try:
         lock.mkdir()
     except FileExistsError as exc:
@@ -855,14 +859,16 @@ def _member_map(members_dir: Path, manifest_path: Path | None,
         path = Path(filename)
         if not path.is_absolute():
             path = members_dir / path
-        offset = spec.get("offset")
-        length = spec.get("length")
-        if (offset is None) != (length is None):
+        has_offset = "offset" in spec
+        has_length = "length" in spec
+        if has_offset != has_length:
             raise PackageError(
                 f"manifest entry {name!r} must give both 'offset' and 'length' or neither")
-        if offset is not None:
-            offset = _parse_int(offset, f"{name}.offset")
-            length = _parse_int(length, f"{name}.length")
+        if has_offset:
+            offset = _parse_int(spec["offset"], f"{name}.offset")
+            length = _parse_int(spec["length"], f"{name}.length")
+        else:
+            offset = length = None
         resolved[name] = {
             "path": path,
             "offset": offset,
@@ -1279,6 +1285,24 @@ def _report_diffs(expected, actual, path: str = "") -> list[str]:
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
+def _generation_snapshot(out: Path) -> dict[str, tuple[int, int, int, int]]:
+    """Read-only identity of every package entry for one-generation checks."""
+    entries: dict[str, tuple[int, int, int, int]] = {}
+    for path in sorted(out.iterdir()):
+        try:
+            st = path.stat()
+        except OSError as exc:
+            raise PackageError(f"cannot inspect package entry {path}: {exc}") from exc
+        entries[path.name] = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    return entries
+
+
+def _generation_changes(before: dict, after: dict) -> list[str]:
+    return sorted(
+        (set(before) ^ set(after))
+        | {name for name in set(before) & set(after) if before[name] != after[name]})
+
+
 def _validate_report_claims(report: dict) -> None:
     if not isinstance(report, dict):
         raise PackageError("report.json root must be an object")
@@ -1320,6 +1344,13 @@ def cmd_verify(args) -> int:
     report_path = out / "report.json"
     if not report_path.is_file():
         raise PackageError(f"missing {report_path}")
+    # Read-only generation guard: a cooperating build must not overlap verify,
+    # and PASS below must describe exactly the package generation seen here.
+    lock = _output_lock_path(out)
+    if lock.exists():
+        raise PackageError(
+            f"another build holds this output-directory lock; verify refused: {lock}")
+    before = _generation_snapshot(out)
     old = _read_build_report(report_path)
     options = old.get("options")
     if not isinstance(options, dict):
@@ -1376,6 +1407,14 @@ def cmd_verify(args) -> int:
         if actual != _sha(data):
             raise PackageError(
                 f"{name} hash mismatch: file {actual}, rebuilt {_sha(data)}")
+    if lock.exists():
+        raise PackageError(
+            f"a cooperating build acquired the output-directory lock during "
+            f"verify: {lock}")
+    changed = _generation_changes(before, _generation_snapshot(out))
+    if changed:
+        raise PackageError(
+            "package generation changed during verify: " + ", ".join(changed))
     print(f"verify: PASS ({report['input']['vbios_version']}, "
           f"{report['support']['status']}, {len(artifacts)} records)")
     return 0

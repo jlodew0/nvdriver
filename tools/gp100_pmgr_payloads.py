@@ -88,6 +88,10 @@ PROVENANCE = {
         ("0x10 + 0x30*i + 0x0", "type - 1: VBIOS P[0x40] entry type"),
         ("0x06/0x08/0x0c..", "VBIOS P[0x40] entry bytes 1..25, type-dependent"),
         ("0x10 + 0x30*i + 0x1c", "maximum voltage: BIT 'P' slot 0x6c device 0 uV [O]"),
+        ("type 3", "header-only placeholder retained from the earlier reference "
+                   "output; the original type-3 host fields and their wire "
+                   "serializer are unresolved, so this row is incomplete and "
+                   "not original-equivalent"),
     ],
     0x27: [
         ("0x00..0x0c", "E32 header; count = table count, mask derived from BIT 'P' slot 0x28"),
@@ -179,6 +183,32 @@ def preflight_output_paths(out: Path, names: list[str]) -> None:
                 raise PayloadError(
                     f"refusing aliased output destinations: {previous} and {dest}")
         destinations.append(dest)
+
+
+def replace_output(dest: Path, data: bytes) -> None:
+    """Replace the directory entry at ``dest`` without reusing its inode.
+
+    ``write_bytes`` truncates whatever inode ``dest`` currently names, so an
+    unrelated local file hard-linked to the destination would change too.
+    Stage a sibling and ``os.replace`` it: the destination gets a fresh inode
+    and any external hard link keeps its old bytes.
+    """
+    tmp = dest.with_name(f".{dest.name}.{os.getpid()}.{os.urandom(4).hex()}.tmp")
+    # Create the stage before entering cleanup: an O_EXCL failure means the
+    # name already belongs to someone else, so it must not be unlinked here.
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, dest)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def _table_layout(rom: bytes, table: int, min_header: int, min_stride: int,
@@ -418,6 +448,13 @@ def emit_power_equations(vb: Vbios) -> bytes:
         ty = rd_u8(vb.rom, v)
         if ty == 0:
             continue
+        # Types 3/5/6/7 are the only rows the reference output retains.  Type 3
+        # is a header-only placeholder: the original has host fields whose
+        # serializer is unresolved, so none of them are emitted here.  That
+        # output is incomplete and carries no original-equivalence claim.
+        if ty not in (0x03, 0x05, 0x06, 0x07):
+            raise PayloadError(
+                f"unsupported power-equation type {ty:#04x} at row {i}")
         mask |= 1 << i
         e = 0x10 + i * 0x30
         out.u32(e, ty - 1)
@@ -804,10 +841,11 @@ def cmd_build(args) -> int:
     preflight_output_paths(out, names)
     out.mkdir(parents=True, exist_ok=True)
     for g in selected:
-        (out / f"pmgr-{g['class']:02x}.bin").write_bytes(blobs[g["class"]])
-    (out / "manifest.json").write_text(
-        json.dumps(manifest(Path(args.vbios), rom, vb, blobs, args.policy), indent=2) + "\n"
-    )
+        replace_output(out / f"pmgr-{g['class']:02x}.bin", blobs[g["class"]])
+    replace_output(
+        out / "manifest.json",
+        (json.dumps(manifest(Path(args.vbios), rom, vb, blobs, args.policy), indent=2)
+         + "\n").encode())
     print(f"wrote {len(selected)} records and manifest.json to {out}")
     for g in selected:
         print(f"  #{g['stock']} class 0x{g['class']:02x} {g['length']} bytes "
