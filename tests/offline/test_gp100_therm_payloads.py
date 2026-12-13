@@ -139,6 +139,26 @@ class ThermPayloads(unittest.TestCase):
         data = json.loads((out / "manifest.json").read_text())
         self.assertEqual([g["class"] for g in data["groups"]], ["0x22", "0x23"])
 
+    def test_build_refuses_symlink_destinations_before_writing(self):
+        for name, dangling in (("therm-22.bin", False),
+                               ("manifest.json", False),
+                               ("manifest.json", True)):
+            with self.subTest(name=name, dangling=dangling):
+                out = self._out()
+                target = out / "sentinel.bin"
+                target.write_bytes(b"sentinel: preserve before symlink refusal")
+                link = out / name
+                try:
+                    link.symlink_to(out / "missing" if dangling else target)
+                except OSError as exc:
+                    self.skipTest(f"symlinks unavailable: {exc}")
+                before = target.read_bytes()
+                result = run(synthetic_vbios(), "build", out)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("symlink", result.stderr)
+                self.assertEqual(target.read_bytes(), before)
+                self.assertEqual({p.name for p in out.iterdir()}, {name, "sentinel.bin"})
+
     @unittest.skipUnless(hasattr(os, "mkfifo"), "requires os.mkfifo")
     def test_build_refuses_fifo_destination_before_writing(self):
         out = self._out()

@@ -165,6 +165,9 @@ def preflight_output_paths(out: Path, names: list[str]) -> None:
     for name in names:
         dest = out / name
         try:
+            if dest.is_symlink():
+                raise PayloadError(
+                    f"refusing output destination {dest}: it is a symlink")
             if dest.exists() and not dest.is_file():
                 raise PayloadError(
                     f"refusing output destination {dest}: it is not a regular file")
@@ -285,8 +288,13 @@ class Vbios:
 
     def dcb_i2c_devices(self) -> int:
         dcb = rd_u16(self.rom, self.image_base + 0x36)
+        if dcb == 0:
+            raise PayloadError("DCB pointer is absent")
         dcb_at = self.image_base + dcb
-        return self.remap(rd_u16(self.rom, dcb_at + 0x12))
+        i2c = rd_u16(self.rom, dcb_at + 0x12)
+        if i2c == 0:
+            raise PayloadError("DCB I2C table pointer is absent")
+        return self.remap(i2c)
 
 
 def pci_image_size(rom: bytes, base: int) -> int | None:
@@ -318,6 +326,12 @@ def open_vbios(rom: bytes, image_base: int | None = None,
     if bit < 2:
         raise PayloadError("BIT header not found")
     bit -= 2  # the magic starts at header+2
+    if image_base is not None and not 0 <= image_base < len(rom):
+        raise PayloadError(f"image base {image_base:#x} outside ROM")
+    if legacy_size is not None and legacy_size <= 0:
+        raise PayloadError("legacy size must be positive")
+    if extended_start is not None and not 0 <= extended_start < len(rom):
+        raise PayloadError(f"extended start {extended_start:#x} outside ROM")
     if image_base is None:
         base, detected = find_pci_image(rom, bit)
     else:
@@ -325,6 +339,8 @@ def open_vbios(rom: bytes, image_base: int | None = None,
     legacy = detected if legacy_size is None else legacy_size
     if legacy <= 0:
         legacy = len(rom) - base
+    if base < 0 or base >= len(rom) or base + legacy > len(rom):
+        raise PayloadError("legacy image outside ROM")
     if extended_start is None:
         ext = base + legacy
         for candidate in range((base + legacy + 0x1FF) & ~0x1FF, len(rom), 0x200):

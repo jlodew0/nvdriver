@@ -477,6 +477,46 @@ class SyntheticPackageTests(unittest.TestCase):
         kept = {p.name: p.read_bytes() for p in backups[0].iterdir()}
         self.assertEqual(kept, before)
 
+    def test_install_resolves_symlink_output_for_stage_and_rollback(self):
+        real = self.dir / "sub" / "real"
+        real.mkdir(parents=True)
+        link = self.dir / "out-link"
+        try:
+            link.symlink_to(real, target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(f"symlinks unavailable: {exc}")
+        report, artifacts = self._package_inputs()
+        package._install_package(link, artifacts, report, False)
+        self.assertTrue(link.is_symlink())
+        before = {p.name: p.read_bytes() for p in real.iterdir() if p.is_file()}
+        dirs: list[Path] = []
+        real_mkdtemp = package.tempfile.mkdtemp
+
+        def record_mkdtemp(*args, **kwargs):
+            dirs.append(Path(kwargs["dir"]))
+            return real_mkdtemp(*args, **kwargs)
+
+        real_replace = package.os.replace
+        calls = 0
+
+        def fail_install(src, dst):
+            nonlocal calls
+            calls += 1
+            if calls == len(before) + 1:
+                raise OSError("injected install failure")
+            return real_replace(src, dst)
+
+        with mock.patch.object(package.tempfile, "mkdtemp",
+                               side_effect=record_mkdtemp), \
+             mock.patch.object(package.os, "replace", side_effect=fail_install):
+            with self.assertRaises(package.PackageError):
+                package._install_package(link, artifacts, report, True)
+        after = {p.name: p.read_bytes() for p in real.iterdir() if p.is_file()}
+        self.assertEqual(after, before)
+        self.assertTrue(link.is_symlink())
+        self.assertTrue(dirs)
+        self.assertTrue(all(path == real.parent for path in dirs), dirs)
+
     def test_force_preflights_all_output_entries_before_deleting(self):
         out = self.dir / "out"
         out.mkdir()
@@ -536,6 +576,20 @@ class SyntheticPackageTests(unittest.TestCase):
         proc = self._compare(out, "--members-manifest", manifest)
         self.assertEqual(proc.returncode, 2)
         self.assertIn("cannot read members manifest", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+
+    def test_compare_rejects_nul_manifest_filename(self):
+        out = self._build(self.dir / "out")
+        members = self.dir / "nul-members"
+        shutil.copytree(out, members)
+        manifest = self.dir / "nul-members.json"
+        manifest.write_text(json.dumps({
+            "schema": package.MEMBER_MAP_SCHEMA,
+            "members": {"pmgr-2a.bin": {"file": "bad\u0000name.bin"}},
+        }))
+        proc = self._compare(members, "--members-manifest", manifest)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("NUL", proc.stderr)
         self.assertNotIn("Traceback", proc.stderr)
 
     def test_verify_rejects_invalid_utf8_report(self):

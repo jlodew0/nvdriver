@@ -162,8 +162,9 @@ def build(vb: Vbios) -> dict[int, bytes]:
 
 PROVENANCE = {
     0x22: [
-        {"offset": "0x00..0x0c", "source": "firmware object header: type 1, slots 1, class 0x22, zero mask"},
-        {"offset": "0x08", "source": "device count 1 (the GPU row)"},
+        {"offset": "0x00..0x0c", "source": "firmware object header: type 1, slots 1, class 0x22"},
+        {"offset": "0x04", "source": "slot count 1"},
+        {"offset": "0x08", "source": "device presence mask: bit 0 set (the GPU row)"},
         {"offset": "0x10 + 0x20*i + 0", "source": "VBIOS P[0x14] device row byte 0 (BIOS class 1)"},
         {"offset": "0x10 + 0x20*i + 0x01..0x1f", "source": "unresolved: runtime Therm HAL object fields; not in the 3-byte VBIOS row"},
     ],

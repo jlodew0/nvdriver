@@ -656,8 +656,9 @@ def _rollback_install(out: Path, backup: Path | None,
 
 def _install_package(out: Path, artifacts: dict[str, bytes], report: dict,
                      force: bool) -> None:
-    with _output_directory_lock(out):
-        _install_package_locked(out, artifacts, report, force)
+    resolved = Path(pmgr.canonical_path(out))
+    with _output_directory_lock(resolved):
+        _install_package_locked(resolved, artifacts, report, force)
 
 
 def _install_package_locked(out: Path, artifacts: dict[str, bytes], report: dict,
@@ -848,6 +849,9 @@ def _member_map(members_dir: Path, manifest_path: Path | None,
         filename = spec.get("file")
         if not isinstance(filename, str) or not filename:
             raise PackageError(f"manifest entry {name!r} needs a non-empty 'file'")
+        if "\x00" in filename:
+            raise PackageError(
+                f"manifest entry {name!r} has a NUL in its 'file' path")
         path = Path(filename)
         if not path.is_absolute():
             path = members_dir / path

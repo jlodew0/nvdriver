@@ -291,7 +291,7 @@ a build/verify/compare round-trip.
 Synthetic tests need no ROM and no network:
 
 ```bash
-python -m unittest tests.offline.test_gp100_vbios_offline_package -v
+python -m unittest discover -s tests/offline -p 'test_gp100_vbios_offline_package.py' -v
 ```
 
 Reference tests are opt-in and read only caller-supplied paths:

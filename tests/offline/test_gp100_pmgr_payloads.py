@@ -228,6 +228,66 @@ class Gp100PmgrPayloadTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 2)
         self.assertIn("DCB I2C", proc.stderr)
 
+    def test_refuses_zero_dcb_pointer(self):
+        rom = bytearray(synthetic_vbios())
+        put16(rom, 0x236, 0)  # image+0x36 DCB pointer
+        bad = self.dir / "dcb-zero.rom"
+        bad.write_bytes(rom)
+        out = self.dir / "out"
+        proc = run("build", "--vbios", bad, "--out", out)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("DCB pointer is absent", proc.stderr)
+        self.assertFalse(out.exists())
+
+    def test_refuses_zero_dcb_i2c_table_pointer(self):
+        rom = bytearray(synthetic_vbios())
+        put16(rom, 0x272, 0)  # DCB at image+0x60, table pointer at +0x12
+        bad = self.dir / "dcb-i2c-zero.rom"
+        bad.write_bytes(rom)
+        out = self.dir / "out"
+        proc = run("build", "--vbios", bad, "--out", out)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("DCB I2C table pointer is absent", proc.stderr)
+        self.assertFalse(out.exists())
+
+    def test_refuses_invalid_explicit_layout_before_scan(self):
+        cases = [
+            (("--image-base=-0x200",), "image base"),
+            (("--legacy-size=0",), "legacy size"),
+            (("--image-base=0x200", "--legacy-size=0x100000"), "legacy image"),
+            (("--extended-start=-0x10",), "extended start"),
+            (("--extended-start=0x3000",), "extended start"),
+        ]
+        for extra, text in cases:
+            with self.subTest(extra=extra):
+                proc = run("inspect", "--vbios", self.rom, *extra)
+                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertIn(text, proc.stderr)
+        proc = run("inspect", "--vbios", self.rom, "--image-base", "0x200",
+                   "--legacy-size", "0x1000", "--extended-start", "0x1200")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_build_refuses_symlink_destinations_before_writing(self):
+        for name, dangling in (("pmgr-2a.bin", False),
+                               ("manifest.json", False),
+                               ("pmgr-2a.bin", True)):
+            with self.subTest(name=name, dangling=dangling):
+                out = self.dir / f"symlink-{name.replace('.', '-')}-{dangling}"
+                out.mkdir()
+                target = self.dir / "sentinel.bin"
+                target.write_bytes(b"sentinel: preserve before symlink refusal")
+                link = out / name
+                try:
+                    link.symlink_to(self.dir / "missing" if dangling else target)
+                except OSError as exc:
+                    self.skipTest(f"symlinks unavailable: {exc}")
+                before = target.read_bytes()
+                proc = run("build", "--vbios", self.rom, "--out", out)
+                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertIn("symlink", proc.stderr)
+                self.assertEqual(target.read_bytes(), before)
+                self.assertEqual({p.name for p in out.iterdir()}, {name})
+
     def test_refuses_voltage_table_without_rows(self):
         rom = bytearray(synthetic_vbios())
         rom[0x483] = 0  # voltage row count
@@ -401,7 +461,8 @@ class Gp100PmgrPayloadTests(unittest.TestCase):
         self.assertEqual(headers["0x26"]["class"], 0x26)
         self.assertEqual(headers["0x27"]["class"], 0x27)
         self.assertEqual(headers["0x28"]["class"], 0x28)
-        self.assertEqual(headers["0x28"]["count"], 8)
+        self.assertEqual(headers["0x28"]["count"],
+                         int(headers["0x28"]["mask"], 16).bit_length())
         self.assertGreater(int(headers["0x28"]["mask"], 16), 0)
         self.assertGreater(int(headers["0x27"]["mask"], 16), 0)
         self.assertGreater(int(headers["0x2a"]["mask"], 16), 0)
