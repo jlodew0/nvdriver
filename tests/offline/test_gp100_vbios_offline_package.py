@@ -611,6 +611,26 @@ class SyntheticPackageTests(unittest.TestCase):
         self.assertIn("pmgr-28.bin", doc["summary"]["records_with_runtime_unknown_differences"])
         self.assertIn("pmgr-28.bin", doc["summary"]["records_with_unexplained_differences"])
 
+    def test_compare_runtime_only_changes_are_not_an_exact_match(self):
+        members = self._build(self.dir / "out", "--policy")
+        target = members / "pmgr-28.bin"
+        data = bytearray(target.read_bytes())
+        # All three runtime ranges, including the adjacent pair at 0x13/0x14.
+        for offset in (*range(0x0C, 0x10), *range(0x12, 0x18)):
+            data[offset] ^= 1
+        target.write_bytes(data)
+        report = self.dir / "runtime.json"
+        proc = self._compare(members, "--policy", report=report)
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        doc = json.loads(report.read_text())
+        record = self._record(doc, "pmgr-28.bin")
+        self.assertTrue(record["runtime_unknown_only"])
+        self.assertEqual(record["runtime_unknown_differences"], 10)
+        self.assertEqual(record["unexplained_differences"], 0)
+        self.assertEqual(record["different_bytes"], 10)
+        self.assertFalse(record["exact_match"])
+        self.assertFalse(doc["summary"]["all_exact_match"])
+
     def test_compare_can_explicitly_include_byte_values(self):
         out = self._build(self.dir / "out", "--policy")
         members = self.dir / "different"
