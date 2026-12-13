@@ -13,6 +13,7 @@ import os
 import pathlib
 import subprocess
 import sys
+import tempfile
 import types
 import unittest
 from unittest import mock
@@ -77,6 +78,39 @@ class FakeNvml:
         FakeNvml.instances.append(self)
 
 
+class PowerNvml:
+    """Minimal real check_nvml_power peer; records mutating Set calls."""
+
+    def __init__(self):
+        self.h = object()
+        self.limit = 250000
+        self.set_calls = []
+
+    def uint(self, name, *args, required=True):
+        if name == "nvmlDeviceGetPowerUsage":
+            return 240000
+        if name in ("nvmlDeviceGetPowerManagementLimit",
+                    "nvmlDeviceGetEnforcedPowerLimit"):
+            return self.limit
+        raise AssertionError(f"unexpected NVML uint {name}")
+
+    def call(self, name, *args):
+        if name == "nvmlDeviceGetPowerManagementLimitConstraints":
+            mn, mx = args[1], args[2]
+            mn._obj.value = 100000
+            mx._obj.value = 300000
+            return 0
+        raise AssertionError(f"unexpected NVML call {name}")
+
+    def raw(self, name, *args):
+        if name == "nvmlDeviceSetPowerManagementLimit":
+            value = args[1].value
+            self.set_calls.append(value)
+            self.limit = value
+            return 0
+        raise AssertionError(f"unexpected NVML raw {name}")
+
+
 def fake_identity(nv, st, bdf, gpu_uuid, expect_device=None, expect_subsystem=None):
     st.update(busid=bdf, nvml_name="NVIDIA RTX A400")
     return "nvml identity ok"
@@ -115,6 +149,7 @@ class ImportIsInert(unittest.TestCase):
         self.assertEqual(caught.exception.code, 0)
         self.assertIn("--phase", out.getvalue())
         self.assertIn("--allow-xid31", out.getvalue())
+        self.assertIn("--allow-post-fault-recovery", out.getvalue())
 
 
 class PhaseSelection(unittest.TestCase):
@@ -185,9 +220,16 @@ class FailFast(unittest.TestCase):
         self.assertEqual(res.rc, 2)
         self.assertIn("--allow-xid31", res.err)
 
-        res = run_main(["--bdf", BDF, "--uuid", UUID, "--phase", "pm"])
+        for argv in (["--phase", "pm"], ["--test-pm-suspend"]):
+            res = run_main(["--bdf", BDF, "--uuid", UUID] + argv)
+            self.assertEqual(res.rc, 2)
+            self.assertIn("outside the bounded", res.err)
+
+    def test_post_fault_recovery_requires_the_fault_phase(self):
+        res = run_main(["--bdf", BDF, "--uuid", UUID,
+                        "--phase", "hwmon", "--allow-post-fault-recovery"])
         self.assertEqual(res.rc, 2)
-        self.assertIn("--test-pm-suspend", res.err)
+        self.assertIn("requires --phase fault", res.err)
 
 
 class TruthfulPass(unittest.TestCase):
@@ -204,6 +246,7 @@ class TruthfulPass(unittest.TestCase):
     def test_full_scope_runs_fault_last_and_then_prints_pass(self):
         res = run_main([
             "--bdf", BDF, "--uuid", UUID, "--phase", "all", "--allow-xid31",
+            "--allow-post-fault-recovery",
         ])
         self.assertEqual(res.rc, 0, res.out)
         out = res.out
@@ -214,6 +257,173 @@ class TruthfulPass(unittest.TestCase):
                            out.index("proc_driver_nvidia"))
         res.mocks["check_rc_fault_and_recovery"].assert_called_once()
         self.assertTrue(FakeGpu.instances[0].closed)
+
+    def test_full_scope_without_recovery_is_incomplete_not_pass(self):
+        res = run_main([
+            "--bdf", BDF, "--uuid", UUID, "--phase", "all", "--allow-xid31",
+        ])
+        self.assertEqual(res.rc, 0, res.out)
+        self.assertIn("GA10X_CORE_PARITY_INCOMPLETE", res.out)
+        self.assertIn("skipped=rc_xid31_recovery_not_run", res.out)
+        self.assertNotIn("GA10X_CORE_PARITY_PASS", res.out)
+        res.mocks["check_rc_fault_and_recovery"].assert_called_once()
+
+    def test_full_scope_required_skip_is_incomplete_not_pass(self):
+        res = run_main(
+            ["--bdf", BDF, "--uuid", UUID, "--phase", "all", "--allow-xid31",
+             "--allow-post-fault-recovery"],
+            {"check_nvml_pcie": mock.Mock(side_effect=PARITY.Skip("pcie unsupported"))})
+        self.assertEqual(res.rc, 0, res.out)
+        self.assertIn("GA10X_CORE_PARITY_INCOMPLETE", res.out)
+        self.assertIn("skipped=nvml_pcie", res.out)
+        self.assertNotIn("GA10X_CORE_PARITY_PASS", res.out)
+
+    def test_finish_requires_every_expected_row(self):
+        rows = []
+        for phase in PARITY.FULL_PHASES:
+            for name in PARITY.PHASE_CHECKS[phase]:
+                rows.append((name, "PASS", False))
+        rows = [row for row in rows if row[0] != "cuda_vec_add"]
+        r = PARITY.Runner()
+        r.rows = rows
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = PARITY.finish(r, PARITY.FULL_PHASES)
+        self.assertEqual(rc, 0)
+        self.assertIn("GA10X_CORE_PARITY_INCOMPLETE", out.getvalue())
+        self.assertIn("missing=cuda_vec_add", out.getvalue())
+        self.assertNotIn("GA10X_CORE_PARITY_PASS", out.getvalue())
+
+
+class FaultRecovery(unittest.TestCase):
+    def setUp(self):
+        self.calls = []
+
+        def fake_run(args, timeout=None):
+            self.calls.append(list(args))
+            stdout = "RC_FAULT_700\n" if args[0] == "rc-fault" else "VEC_ADD_CHILD_OK\n"
+            return types.SimpleNamespace(returncode=0, stdout=stdout, stderr="")
+
+        self.fake_run = fake_run
+        self.parent = mock.Mock(return_value=None)
+
+    def test_fault_without_recovery_stops_after_700(self):
+        with mock.patch.multiple(PARITY, run_child=self.fake_run,
+                                 vec_add_check=self.parent):
+            text = PARITY.check_rc_fault_and_recovery(object())
+        self.assertEqual(self.calls, [["rc-fault"]])
+        self.parent.assert_not_called()
+        self.assertIn("recovery opens not authorized", text)
+
+    def test_explicit_recovery_runs_fresh_and_parent_checks(self):
+        with mock.patch.multiple(PARITY, run_child=self.fake_run,
+                                 vec_add_check=self.parent):
+            text = PARITY.check_rc_fault_and_recovery(object(), allow_recovery=True)
+        self.assertEqual(self.calls, [["rc-fault"], ["vec-add"]])
+        self.parent.assert_called_once()
+        self.assertIn("fresh process ok", text)
+
+    def test_fault_failure_never_runs_recovery(self):
+        def failing_run(args, timeout=None):
+            self.calls.append(list(args))
+            return types.SimpleNamespace(returncode=1, stdout="", stderr="timeout")
+
+        for allow in (False, True):
+            self.calls.clear()
+            with self.subTest(allow_recovery=allow), \
+                    mock.patch.multiple(PARITY, run_child=failing_run,
+                                        vec_add_check=self.parent):
+                with self.assertRaises(RuntimeError):
+                    PARITY.check_rc_fault_and_recovery(object(), allow_recovery=allow)
+            self.assertEqual(self.calls, [["rc-fault"]])
+            self.parent.assert_not_called()
+            self.parent.reset_mock()
+
+    def test_main_fault_without_recovery_does_not_open_again(self):
+        res = run_main(
+            ["--bdf", BDF, "--uuid", UUID, "--phase", "fault", "--allow-xid31"],
+            {"check_rc_fault_and_recovery": PARITY.check_rc_fault_and_recovery,
+             "run_child": self.fake_run, "vec_add_check": self.parent})
+        self.assertEqual(res.rc, 0, res.out)
+        self.assertEqual(self.calls, [["rc-fault"]])
+        self.parent.assert_not_called()
+        self.assertIn("rc_xid31_recovery_not_run", res.out)
+        self.assertIn("GA10X_CORE_PARITY_SUBSET_PASS", res.out)
+
+    def test_main_explicit_recovery_runs_both_checks(self):
+        res = run_main(
+            ["--bdf", BDF, "--uuid", UUID, "--phase", "fault", "--allow-xid31",
+             "--allow-post-fault-recovery"],
+            {"check_rc_fault_and_recovery": PARITY.check_rc_fault_and_recovery,
+             "run_child": self.fake_run, "vec_add_check": self.parent})
+        self.assertEqual(res.rc, 0, res.out)
+        self.assertEqual(self.calls, [["rc-fault"], ["vec-add"]])
+        self.parent.assert_called_once()
+        self.assertNotIn("rc_xid31_recovery_not_run", res.out)
+
+
+class PowerOptIn(unittest.TestCase):
+    def setUp(self):
+        self.nv = PowerNvml()
+
+    def test_environment_alone_does_not_enable_direct_mutation(self):
+        with mock.patch.dict(os.environ, {"GA10X_ALLOW_POWER_LIMIT_TEST": "1"}):
+            text = PARITY.check_nvml_power(self.nv, {})
+        self.assertEqual(self.nv.set_calls, [])
+        self.assertIn("read-only", text)
+
+    def test_explicit_parameter_enables_direct_roundtrip(self):
+        text = PARITY.check_nvml_power(self.nv, {}, allow_mutation=True)
+        self.assertEqual(self.nv.set_calls, [248000, 250000])
+        self.assertIn("restored 250000mW", text)
+
+    def test_main_environment_alone_does_not_enable_mutation(self):
+        with mock.patch.dict(os.environ, {"GA10X_ALLOW_POWER_LIMIT_TEST": "1"}):
+            res = run_main(
+                ["--bdf", BDF, "--uuid", UUID, "--phase", "nvml"],
+                {"Nvml": lambda bdf=None: self.nv,
+                 "check_nvml_power": PARITY.check_nvml_power})
+        self.assertEqual(res.rc, 0, res.out)
+        self.assertEqual(self.nv.set_calls, [])
+        self.assertIn("set=skipped(read-only)", res.out)
+
+    def test_main_cli_flag_enables_mutation_roundtrip(self):
+        res = run_main(
+            ["--bdf", BDF, "--uuid", UUID, "--phase", "nvml",
+             "--allow-power-limit-test"],
+            {"Nvml": lambda bdf=None: self.nv,
+             "check_nvml_power": PARITY.check_nvml_power})
+        self.assertEqual(res.rc, 0, res.out)
+        self.assertEqual(self.nv.set_calls, [248000, 250000])
+        self.assertIn("restored 250000mW", res.out)
+
+
+class ProcViewTimeouts(unittest.TestCase):
+    def test_mount_timeout_is_numeric_and_fails(self):
+        with mock.patch.object(PARITY.os.path, "isfile", return_value=False), \
+                mock.patch.object(
+                    PARITY.subprocess, "run",
+                    side_effect=subprocess.TimeoutExpired("mount", PARITY.PROC_TIMEOUT)) as run:
+            with self.assertRaises(RuntimeError):
+                with PARITY.ProcView():
+                    pass
+        self.assertEqual(run.call_args.kwargs["timeout"], PARITY.PROC_TIMEOUT)
+
+    def test_umount_timeout_is_numeric_and_does_not_hang(self):
+        tmp = tempfile.mkdtemp(prefix="procview-test.")
+        try:
+            pv = PARITY.ProcView()
+            pv.mnt, pv.root = tmp, tmp
+            with mock.patch.object(
+                    PARITY.subprocess, "run",
+                    side_effect=subprocess.TimeoutExpired("umount", PARITY.PROC_TIMEOUT)) as run, \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                pv.__exit__(None, None, None)
+            self.assertEqual(run.call_args.kwargs["timeout"], PARITY.PROC_TIMEOUT)
+            self.assertIn("timed out", err.getvalue())
+        finally:
+            if os.path.isdir(tmp):
+                os.rmdir(tmp)
 
 
 class ChildInvocation(unittest.TestCase):

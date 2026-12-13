@@ -15,15 +15,20 @@ and checks, against whichever driver owns the GPU:
               return 700), then fresh-process and surviving-parent compute
   hwmon_*     /sys/class/hwmon/hwmon*(name == nvdriver) channels
   proc_*      /proc/driver/nvidia/version and gpus/<bdf>/power (fresh proc mount when
-              the guest bind-mounts a stub over /proc/driver)
-  pm_*        (--test-pm-suspend) pm_test=devices + freeze/mem via rtcwake, then
-              GPU/CUDA/hwmon re-verification
+              the guest bind-mounts a stub over /proc/driver; mount/umount use the
+              numeric ProcView timeout)
+  pm_*        refused: PM/suspend is outside the bounded harness contract.  A
+              sysfs suspend write can block in the kernel and cannot be bounded by
+              a userspace timeout; use a separately supervised external run with
+              an external watchdog.
 
-Prints GA10X_CORE_PARITY_PASS and exits 0 only if every non-optional check passes
-for the full core scope; a bounded selection prints GA10X_CORE_PARITY_SUBSET_PASS
-with the exact phase list instead.  A FAIL stops the run immediately: no later
-GPU opens, resets, unbinds or restores follow.  SKIP means the capability is
-absent (NOT_SUPPORTED, missing symbol, no PM support).
+Prints GA10X_CORE_PARITY_PASS and exits 0 only when the full core scope ran, every
+required check PASSed, and no required check was SKIPped.  A bounded selection
+prints GA10X_CORE_PARITY_SUBSET_PASS with the exact phase list; a full selection
+with a required SKIP or a missing required check prints
+GA10X_CORE_PARITY_INCOMPLETE and must not be called a full PASS.  A FAIL stops the
+run immediately: no later GPU opens, resets, unbinds or restores follow.  SKIP
+means the capability is absent (NOT_SUPPORTED, missing symbol, no PM support).
 
 Safety contract:
   * --bdf and --uuid are mandatory outside --child mode.  The source sysfs PCI
@@ -31,9 +36,15 @@ Safety contract:
     with them before libcuda/libnvidia-ml is loaded.
   * --phase selects bounded checks; the default is the read-only identity gate.
   * The intentional Xid-31/fault phase runs only with --allow-xid31, is always
-    ordered last, and is never implied by a plain full run.
-  * Every foreground child gets the numeric --child-timeout; a timeout is a
-    stop signal, never a retry.
+    ordered last, and is never implied by a plain full run.  By default the fault
+    phase stops after observing CUDA_ERROR_ILLEGAL_ADDRESS(700); the fresh-process
+    and parent-context recovery opens require the separate
+    --allow-post-fault-recovery opt-in and are never attempted after an unexpected
+    timeout or failure.
+  * Foreground child processes and ProcView mount/umount use numeric timeouts; a
+    timeout is a stop signal, never a retry.  PM/suspend is explicitly refused
+    because a sysfs suspend write can block in the kernel and no userspace timeout
+    can bound that state; it needs a separately supervised external watchdog.
 """
 import argparse
 import array
@@ -63,9 +74,24 @@ NVML_FUNCTION_NOT_FOUND = 13
 # opens, resets, unbinds or restores.
 FULL_PHASES = ("identity", "nvml", "cuda", "ipc", "hwmon", "proc", "fault")
 PHASES = ("identity", "nvml", "cuda", "ipc", "hwmon", "proc", "pm", "fault")
+# Required row names per selected phase.  A full-scope run must produce every
+# row and every row must PASS; a SKIP or a missing row is INCOMPLETE.
+PHASE_CHECKS = {
+    "identity": ("identity_source", "identity_nvml"),
+    "nvml": ("nvml_pcie", "nvml_memory_bar1", "nvml_clocks_pstate_util",
+             "nvml_thermal", "nvml_power_limit_roundtrip"),
+    "cuda": ("cuda_device_traits", "cuda_vec_add", "cuda_fp64_int32_shfl",
+             "cuda_streams_pinned_events", "cuda_async_alloc",
+             "cuda_managed_advise_prefetch", "cuda_graph", "cuda_vmm"),
+    "ipc": ("cuda_ipc",),
+    "hwmon": ("hwmon_nvdriver",),
+    "proc": ("proc_driver_nvidia",),
+    "fault": ("rc_xid31_illegal_address_recovery",),
+}
 SYSFS_PCI = "/sys/bus/pci/devices"
 NV_PROC_GPU = "/proc/driver/nvidia/gpus"
 CHILD_TIMEOUT = 120.0
+PROC_TIMEOUT = 30.0
 ACTIVE_BDF = None
 ACTIVE_UUID = None
 ACTIVE_ALLOW_XID31 = False
@@ -779,10 +805,12 @@ def check_ipc(g):
     return "cuIpcGet/OpenMemHandle + Get/OpenEventHandle across child"
 
 
-def check_rc_fault_and_recovery(g):
+def check_rc_fault_and_recovery(g, allow_recovery=False):
     cp = run_child(["rc-fault"])
     if cp.returncode != 0 or "RC_FAULT_700" not in cp.stdout:
         raise RuntimeError(f"fault child did not get CUDA_ERROR_ILLEGAL_ADDRESS(700) cleanly: rc={cp.returncode}: {tail(cp)}")
+    if not allow_recovery:
+        return "child 700 observed; recovery opens not authorized"
     cp2 = run_child(["vec-add"])
     if cp2.returncode != 0 or "VEC_ADD_CHILD_OK" not in cp2.stdout:
         raise RuntimeError(f"fresh process vec_add after Xid31 failed rc={cp2.returncode}: {tail(cp2)}")
@@ -970,7 +998,7 @@ def check_nvml_thermal(nv, st):
     return " ".join(parts)
 
 
-def check_nvml_power(nv, st):
+def check_nvml_power(nv, st, allow_mutation=False):
     use = nv.uint("nvmlDeviceGetPowerUsage")
     mn, mx = ctypes.c_uint(), ctypes.c_uint()
     nv.call("nvmlDeviceGetPowerManagementLimitConstraints", nv.h, ctypes.byref(mn), ctypes.byref(mx))
@@ -984,7 +1012,7 @@ def check_nvml_power(nv, st):
         raise RuntimeError(f"power {src_name} {orig} mW outside constraints [{mn.value}, {mx.value}]")
     note = f"usage={use}mW {src_name}={orig}mW constraints=[{mn.value},{mx.value}]"
     target = max(mn.value, orig - 2000) if orig > mn.value else min(mx.value, orig + 2000)
-    if target == orig or lim is None or os.environ.get("GA10X_ALLOW_POWER_LIMIT_TEST") != "1":
+    if target == orig or lim is None or not allow_mutation:
         reason = "min==max" if target == orig else ("no_pm_limit" if lim is None else "read-only")
         return note + f" set=skipped({reason})"
     rc = nv.raw("nvmlDeviceSetPowerManagementLimit", nv.h, ctypes.c_uint(target))
@@ -1063,7 +1091,14 @@ class ProcView:
             self.root = "/proc"
             return self
         self.mnt = tempfile.mkdtemp(prefix="procview.")
-        r = subprocess.run(["mount", "-t", "proc", "proc", self.mnt], capture_output=True, text=True)
+        try:
+            r = subprocess.run(["mount", "-t", "proc", "proc", self.mnt],
+                               capture_output=True, text=True, timeout=PROC_TIMEOUT)
+        except subprocess.TimeoutExpired as e:
+            os.rmdir(self.mnt)
+            self.mnt = None
+            raise RuntimeError(
+                f"fresh proc mount timed out after {PROC_TIMEOUT:.0f}s") from e
         if r.returncode:
             os.rmdir(self.mnt)
             self.mnt = None
@@ -1073,7 +1108,12 @@ class ProcView:
 
     def __exit__(self, *exc):
         if self.mnt:
-            subprocess.run(["umount", self.mnt], capture_output=True)
+            try:
+                subprocess.run(["umount", self.mnt], capture_output=True,
+                               text=True, timeout=PROC_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                print(f"WARNING: umount {self.mnt} timed out after {PROC_TIMEOUT:.0f}s; "
+                      "leaving it for external cleanup", file=sys.stderr, flush=True)
             try:
                 os.rmdir(self.mnt)
             except OSError:
@@ -1366,6 +1406,9 @@ class Runner:
     def failed(self):
         return [n for n, s, opt in self.rows if s == "FAIL" and not opt]
 
+    def skipped_required(self):
+        return [n for n, s, opt in self.rows if s == "SKIP" and not opt]
+
 
 def run_checks(r, checks, *args):
     """Run an ordered check group; stop immediately on the first failure."""
@@ -1378,15 +1421,28 @@ def run_checks(r, checks, *args):
 
 def finish(r, phases):
     bad = r.failed()
+    skipped = r.skipped_required()
+    expected = [name for phase in phases for name in PHASE_CHECKS.get(phase, ())]
+    ran = {name for name, _, _ in r.rows}
+    missing = [name for name in expected if name not in ran]
     counts = {s: sum(1 for _, x, _ in r.rows if x == s) for s in ("PASS", "FAIL", "SKIP")}
     print(f"SUMMARY: {counts}", flush=True)
     if bad:
         print(f"GA10X_CORE_PARITY_FAIL failed={','.join(bad)}", flush=True)
         return 1
-    if set(FULL_PHASES).issubset(set(phases)):
+    full = set(FULL_PHASES).issubset(set(phases))
+    attrs = []
+    if skipped:
+        attrs.append("skipped=" + ",".join(skipped))
+    if missing:
+        attrs.append("missing=" + ",".join(missing))
+    suffix = (" " + " ".join(attrs)) if attrs else ""
+    if full and not skipped and not missing:
         print("GA10X_CORE_PARITY_PASS", flush=True)
+    elif full:
+        print(f"GA10X_CORE_PARITY_INCOMPLETE phases={','.join(phases)}{suffix}", flush=True)
     else:
-        print(f"GA10X_CORE_PARITY_SUBSET_PASS phases={','.join(phases)}", flush=True)
+        print(f"GA10X_CORE_PARITY_SUBSET_PASS phases={','.join(phases)}{suffix}", flush=True)
     return 0
 
 
@@ -1402,10 +1458,15 @@ def main():
                          "intentional Xid-31 test")
     ap.add_argument("--allow-xid31", action="store_true",
                     help="explicitly allow the intentional Xid-31/fault phase")
+    ap.add_argument("--allow-post-fault-recovery", action="store_true",
+                    help="also run the fresh-process and parent-context recovery "
+                         "opens after the intentional Xid-31 (separate opt-in; "
+                         "never automatic after a timeout or failure)")
     ap.add_argument("--child-timeout", type=positive_float, default=120.0,
                     help="numeric foreground child timeout in seconds (default 120)")
     ap.add_argument("--test-pm-suspend", action="store_true",
-                    help="also run pm_test=devices and freeze/mem (rtcwake) suspend cycles with post-resume checks")
+                    help="refused: PM/suspend is outside the bounded timeout contract "
+                         "and needs a separately supervised external run")
     ap.add_argument("--allow-power-limit-test", action="store_true",
                     help="allow mutating NVML power limit round-trip test")
     ap.add_argument("--expect-device", type=lambda s: int(s, 16),
@@ -1459,19 +1520,17 @@ def main():
         ap.error("--phase fault (or all) requires --allow-xid31")
     if "fault" in phases and phases[-1] != "fault":
         ap.error("the fault phase must be last; no GPU work follows an intentional Xid-31")
-    if "pm" in phases and not args.test_pm_suspend:
-        ap.error("--phase pm requires --test-pm-suspend")
-    if args.test_pm_suspend and "pm" not in phases:
-        ap.error("--test-pm-suspend requires --phase pm")
+    if args.allow_post_fault_recovery and "fault" not in phases:
+        ap.error("--allow-post-fault-recovery requires --phase fault")
+    if "pm" in phases or args.test_pm_suspend:
+        ap.error("PM/suspend is outside the bounded harness contract: a sysfs suspend "
+                 "write can block in the kernel and cannot be bounded by a userspace "
+                 "timeout. Use a separately supervised external run with an external "
+                 "watchdog; --phase pm/--test-pm-suspend are refused here.")
     if (args.expect_sm is not None or expect_cc is not None) and "cuda" not in phases:
         ap.error("--expect-sm/--expect-cc require --phase cuda")
     if args.allow_power_limit_test and "nvml" not in phases:
         ap.error("--allow-power-limit-test requires --phase nvml")
-
-    if args.allow_power_limit_test:
-        os.environ["GA10X_ALLOW_POWER_LIMIT_TEST"] = "1"
-    if args.test_pm_suspend and has_9p_root_or_repo() and os.environ.get("GA10X_RAM_STAGED") != "1":
-        reexec_ram_staged()
 
     print(f"SCOPE phases={','.join(phases)} bdf={bdf} uuid={gpu_uuid}", flush=True)
     r, st = Runner(), {}
@@ -1503,9 +1562,12 @@ def main():
             ("nvml_memory_bar1", check_nvml_memory),
             ("nvml_clocks_pstate_util", check_nvml_clocks_pstate_util),
             ("nvml_thermal", check_nvml_thermal),
-            ("nvml_power_limit_roundtrip", check_nvml_power),
         )
         if not run_checks(r, nv_checks, nv, st):
+            return finish(r, phases)
+        r.run("nvml_power_limit_roundtrip", check_nvml_power, nv, st,
+              args.allow_power_limit_test)
+        if r.failed():
             return finish(r, phases)
 
     def open_gpu():
@@ -1568,15 +1630,11 @@ def main():
             defer_cleanup(g)
             return finish(r, phases)
 
-    if "pm" in phases and nv:
-        for name in ("devices", "freeze", "mem"):
-            r.run(f"pm_{name}", pm_cycle, name, nv, st)
-            if r.failed():
-                defer_cleanup(g)
-                return finish(r, phases)
+    # PM/suspend was refused during argument validation: a sysfs suspend write
+    # can block in the kernel and no userspace timeout can bound that state.
 
-    # The intentional Xid-31 test is always the final action: nothing opens,
-    # resets, unbinds or restores the GPU afterwards.
+    # The intentional Xid-31 test is always the final action.  By default it
+    # stops after the 700 observation; recovery opens are a separate opt-in.
     if "fault" in phases:
         if g is None:
             try:
@@ -1585,7 +1643,12 @@ def main():
                 r.rows.append(("cuda_context_ptx_jit", "FAIL", False))
                 print(f"CHECK cuda_context_ptx_jit: FAIL {type(e).__name__}: {e}", flush=True)
         if g and not r.failed():
-            r.run("rc_xid31_illegal_address_recovery", check_rc_fault_and_recovery, g)
+            r.run("rc_xid31_illegal_address_recovery", check_rc_fault_and_recovery, g,
+                  args.allow_post_fault_recovery)
+            if not r.failed() and not args.allow_post_fault_recovery:
+                r.rows.append(("rc_xid31_recovery_not_run", "SKIP", False))
+                print("CHECK rc_xid31_recovery_not_run: SKIP recovery opens not authorized "
+                      "(--allow-post-fault-recovery)", flush=True)
         if r.failed():
             defer_cleanup(g)
             return finish(r, phases)
