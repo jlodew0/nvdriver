@@ -52,6 +52,14 @@ Safety contract:
     timeout is a stop signal, never a retry.  PM/suspend is explicitly refused
     because a sysfs suspend write can block in the kernel and no userspace timeout
     can bound that state; it needs a separately supervised external watchdog.
+
+  * Deadlines are BEST EFFORT, not a hard bounded-return guarantee.  Python's
+    subprocess.run kills the child and then waits before raising TimeoutExpired;
+    an uninterruptible D-state child can outlive the deadline.  Native library
+    calls have no per-child deadline.  --externally-supervised is a required
+    caller attestation that an independent external watchdog was arranged; it
+    is not proof that one exists, and the harness only provides host-responsive
+    containment.
 """
 import argparse
 import array
@@ -104,6 +112,7 @@ EXIT_INCOMPLETE = 2
 ACTIVE_BDF = None
 ACTIVE_UUID = None
 ACTIVE_ALLOW_XID31 = False
+ACTIVE_EXTERNALLY_SUPERVISED = False
 
 
 class Skip(Exception):
@@ -523,6 +532,23 @@ def _cleanup_cuda(cleanup_errors, c, fn, *args):
         cleanup_errors.append(f"{fn} raised {e}")
 
 
+def _raise_cleanup_failure(cleanup_errors):
+    """A cleanup error is a hard failure unless a prior hard failure exists.
+
+    A capability Skip must not hide a failed stream/context/memory cleanup:
+    the caller would otherwise record only a SKIP and continue. Preserve an
+    existing hard failure as the primary error; a Skip is not a hard failure
+    for this purpose.
+    """
+    if not cleanup_errors:
+        return
+    active = sys.exc_info()[0]
+    if active is None or issubclass(active, Skip):
+        raise RuntimeError(f"cleanup failed: {'; '.join(cleanup_errors)}")
+    print(f"WARNING: cleanup failed after primary {active.__name__}: "
+          f"{'; '.join(cleanup_errors)}", file=sys.stderr, flush=True)
+
+
 def check_streams_pinned(g):
     c, n, S = g.cu, 1024, 4
     nb = n * 4
@@ -583,8 +609,7 @@ def check_streams_pinned(g):
                 g.free(dbuf)
             except Exception as e:
                 cleanup_errors.append(f"free raised {e}")
-        if cleanup_errors and sys.exc_info()[0] is None:
-            raise RuntimeError(f"cleanup failed: {'; '.join(cleanup_errors)}")
+        _raise_cleanup_failure(cleanup_errors)
 
 
 def check_async_alloc(g):
@@ -625,8 +650,7 @@ def check_async_alloc(g):
         if pin is not None and pin.value:
             _cleanup_cuda(cleanup_errors, c, "cuMemFreeHost", pin)
         _cleanup_cuda(cleanup_errors, c, "cuStreamDestroy_v2", st)
-        if cleanup_errors and sys.exc_info()[0] is None:
-            raise RuntimeError(f"cleanup failed: {'; '.join(cleanup_errors)}")
+        _raise_cleanup_failure(cleanup_errors)
 
 
 def check_managed(g):
@@ -783,6 +807,8 @@ def check_vmm(g):
 
 def _child_extra_args(args):
     extra = ["--bdf", ACTIVE_BDF, "--uuid", ACTIVE_UUID]
+    if ACTIVE_EXTERNALLY_SUPERVISED:
+        extra.append("--externally-supervised")
     if args and args[0] == "rc-fault" and ACTIVE_ALLOW_XID31:
         extra.append("--allow-xid31")
     return extra
@@ -985,8 +1011,13 @@ def check_nvml_memory(nv, st):
     m2 = NvmlMem2()
     m2.version = ctypes.sizeof(NvmlMem2) | (2 << 24)
     if nv.opt("nvmlDeviceGetMemoryInfo_v2", nv.h, ctypes.byref(m2)):
-        if m2.total == 0 or m2.used + m2.free + m2.reserved > m2.total + (1 << 20):
+        # NVML v2 defines used as including reserved; adding reserved again
+        # double-counts it. Check only used+free against total, and if the
+        # reserved field is validated, require it not to exceed used.
+        if m2.total == 0 or m2.used + m2.free > m2.total + (1 << 20):
             raise RuntimeError(f"inconsistent memory v2 total={m2.total} reserved={m2.reserved} used={m2.used} free={m2.free}")
+        if m2.reserved > m2.used:
+            raise RuntimeError(f"inconsistent memory v2 reserved={m2.reserved} > used={m2.used}")
         note += f" v2(reserved={m2.reserved >> 20}MiB)"
     else:
         note += " v2=unsupported"
@@ -1118,16 +1149,22 @@ def check_hwmon(nv, st):
 class ProcView:
     """Yields a directory whose driver/nvidia tree shows the module's real procfs entries."""
 
-    def __init__(self, required="driver/nvidia/version"):
-        self.required = required
+    def __init__(self, required=("driver/nvidia/version",)):
+        if isinstance(required, str):
+            required = (required,)
+        self.required = tuple(required)
 
     def __enter__(self):
         self.mnt = None
         self.cleanup_required = False
         self.cleanup_error = None
-        if os.path.isfile(os.path.join("/proc", self.required)):
+        if all(os.path.isfile(os.path.join("/proc", p)) for p in self.required):
             self.root = "/proc"
             return self
+        if not ACTIVE_EXTERNALLY_SUPERVISED:
+            raise RuntimeError(
+                "fallback proc mount requires --externally-supervised: the caller must "
+                "attest an independent external watchdog; deadlines are best-effort")
         self.mnt = tempfile.mkdtemp(prefix="procview.")
         try:
             r = subprocess.run(["mount", "-t", "proc", "proc", self.mnt],
@@ -1188,15 +1225,16 @@ class ProcView:
 
 
 def check_proc(nv, st):
-    with ProcView() as pv:
+    bdf = st.get("busid", "").lower()
+    bdf = bdf[-12:] if len(bdf) >= 12 else bdf
+    required = ("driver/nvidia/version", f"driver/nvidia/gpus/{bdf}/power")
+    with ProcView(required=required) as pv:
         base = os.path.join(pv.root, "driver/nvidia")
         with open(os.path.join(base, "version")) as f:
             ver = f.read()
         if "NVRM version" not in ver:
             raise RuntimeError(f"{base}/version lacks 'NVRM version': {ver[:200]!r}")
         gpus = sorted(os.listdir(os.path.join(base, "gpus")))
-        bdf = st.get("busid", "").lower()
-        bdf = bdf[-12:] if len(bdf) >= 12 else bdf
         pick = next((g for g in gpus if g.lower() == bdf), None)
         if pick is None:
             raise RuntimeError(f"no gpus/<bdf> dir for {bdf} (have {gpus})")
@@ -1422,10 +1460,17 @@ def child_main(args):
         vec_add_check(g, 4096)  # healthy before the fault
         g.launch("bad_write", 1, 1, None, u64(ILLEGAL_VA))
         rc = g.cu.raw("cuCtxSynchronize")
-        g.cu.raw("cuCtxDestroy_v2", g.ctx)
-        print(f"RC_FAULT_RESULT: cuCtxSynchronize={rc}", flush=True)
+        destroy_rc = g.cu.raw("cuCtxDestroy_v2", g.ctx)
+        print(f"RC_FAULT_RESULT: cuCtxSynchronize={rc} "
+              f"cuCtxDestroy_v2={destroy_rc}", flush=True)
         if rc != CUDA_ERROR_ILLEGAL_ADDRESS:
             sys.exit(3)
+        # CUDA documents that context destruction can surface a repeated
+        # asynchronous error. Accept the clean teardown (0) and the same
+        # illegal-address 700; reject any unrelated teardown status before
+        # the success marker can authorize a recovery open.
+        if destroy_rc not in (0, CUDA_ERROR_ILLEGAL_ADDRESS):
+            sys.exit(4)
         print("RC_FAULT_700", flush=True)
     elif args.mode == "hwmon":
         print("HWMON_CHILD_OK", check_hwmon(None, {"busid": args.bdf}), flush=True)
@@ -1536,6 +1581,12 @@ def main():
                     help="also run the fresh-process and parent-context recovery "
                          "opens after the intentional Xid-31 (separate opt-in; "
                          "never automatic after a timeout or failure)")
+    ap.add_argument("--externally-supervised", action="store_true",
+                    help="REQUIRED before any native library/init or fallback proc "
+                         "mount: attest the caller arranged an independent external "
+                         "watchdog. This is an attestation, not proof a watchdog "
+                         "exists. Deadlines are best-effort: a child stuck in "
+                         "uninterruptible D-state may outlive them.")
     ap.add_argument("--child-timeout", type=positive_float, default=120.0,
                     help="numeric foreground child timeout in seconds (default 120)")
     ap.add_argument("--test-pm-suspend", action="store_true",
@@ -1556,7 +1607,7 @@ def main():
     ap.add_argument("--evt-handle", help=argparse.SUPPRESS)
     args = ap.parse_args()
 
-    global CHILD_TIMEOUT, ACTIVE_BDF, ACTIVE_UUID, ACTIVE_ALLOW_XID31
+    global CHILD_TIMEOUT, ACTIVE_BDF, ACTIVE_UUID, ACTIVE_ALLOW_XID31, ACTIVE_EXTERNALLY_SUPERVISED
     CHILD_TIMEOUT = args.child_timeout
 
     bdf = gpu_uuid = None
@@ -1577,6 +1628,15 @@ def main():
             ap.error("--expect-cc takes MAJOR.MINOR, e.g. 8.6")
     args.bdf, args.uuid, args.expect_cc = bdf, gpu_uuid, expect_cc
     ACTIVE_BDF, ACTIVE_UUID, ACTIVE_ALLOW_XID31 = bdf, gpu_uuid, args.allow_xid31
+    ACTIVE_EXTERNALLY_SUPERVISED = bool(args.externally_supervised)
+    if not ACTIVE_EXTERNALLY_SUPERVISED:
+        ap.error("--externally-supervised is required before any native library/init "
+                 "or fallback proc mount: attest that the caller arranged an "
+                 "independent external watchdog. Deadlines are best-effort and do "
+                 "not guarantee return from an uninterruptible D-state child.")
+    print("SUPERVISION: external watchdog attested by caller; deadlines are "
+          "best-effort host-responsive containment only, not a hard bounded return",
+          file=sys.stderr, flush=True)
 
     if args.mode:
         if not (bdf and gpu_uuid):

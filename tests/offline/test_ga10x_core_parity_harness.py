@@ -24,6 +24,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "tools" / "vm" / "ga10x_core_parity.py"
 
 BDF = "0000:02:00.0"
+PROC_BDF = "0000-02-00-0"
 UUID = "GPU-12345678-1234-1234-1234-123456789abc"
 
 CHECK_NAMES = (
@@ -118,7 +119,10 @@ def fake_identity(nv, st, bdf, gpu_uuid, expect_device=None, expect_subsystem=No
     return "nvml identity ok"
 
 
-def run_main(argv, overrides=None):
+def run_main(argv, overrides=None, supervise=True):
+    argv = list(argv)
+    if supervise and "--externally-supervised" not in argv:
+        argv.append("--externally-supervised")
     mocks = {name: mock.Mock(return_value="ok") for name in CHECK_NAMES}
     mocks["check_source_identity"] = mock.Mock(return_value="source identity ok")
     mocks["check_nvml_identity"] = mock.Mock(side_effect=fake_identity)
@@ -379,6 +383,21 @@ class FaultRecovery(unittest.TestCase):
             self.parent.assert_not_called()
             self.parent.reset_mock()
 
+    def test_unrelated_teardown_status_blocks_recovery(self):
+        def failing_run(args, timeout=None):
+            self.calls.append(list(args))
+            return types.SimpleNamespace(
+                returncode=4,
+                stdout="RC_FAULT_RESULT: cuCtxSynchronize=700 cuCtxDestroy_v2=201\n",
+                stderr="")
+
+        with mock.patch.multiple(PARITY, run_child=failing_run,
+                                 vec_add_check=self.parent):
+            with self.assertRaises(RuntimeError):
+                PARITY.check_rc_fault_and_recovery(object(), allow_recovery=True)
+        self.assertEqual(self.calls, [["rc-fault"]])
+        self.parent.assert_not_called()
+
     def test_main_fault_without_recovery_does_not_open_again(self):
         res = run_main(
             ["--bdf", BDF, "--uuid", UUID, "--phase", "fault", "--allow-xid31"],
@@ -401,6 +420,106 @@ class FaultRecovery(unittest.TestCase):
         self.assertEqual(self.calls, [["rc-fault"], ["vec-add"]])
         self.parent.assert_called_once()
         self.assertNotIn("rc_xid31_recovery_not_run", res.out)
+
+
+class AsyncCleanup(unittest.TestCase):
+    def _gpu(self, alloc_rc, destroy_rc):
+        class Cu:
+            def has(self, name):
+                return True
+
+            def call(self, name, *args):
+                if name in ("cuStreamCreate", "cuMemHostAlloc"):
+                    args[0]._obj.value = 1
+                return 0
+
+            def raw(self, name, *args):
+                if name == "cuMemAllocAsync":
+                    args[0]._obj.value = 3
+                    return alloc_rc
+                if name == "cuStreamDestroy_v2":
+                    return destroy_rc
+                return 0
+
+        class Gpu:
+            def __init__(self):
+                self.cu = Cu()
+
+            def launch(self, *args, **kwargs):
+                return None
+
+        return Gpu()
+
+    def test_skip_with_failed_stream_destroy_is_hard_failure(self):
+        with self.assertRaises(RuntimeError) as caught:
+            PARITY.check_async_alloc(self._gpu(PARITY.CUDA_ERROR_NOT_SUPPORTED, 1))
+        self.assertIn("cleanup failed", str(caught.exception))
+        self.assertNotIsInstance(caught.exception, PARITY.Skip)
+
+    def test_skip_with_healthy_cleanup_stays_skip(self):
+        with self.assertRaises(PARITY.Skip):
+            PARITY.check_async_alloc(self._gpu(PARITY.CUDA_ERROR_NOT_SUPPORTED, 0))
+
+    def test_primary_hard_failure_is_preserved(self):
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            with self.assertRaises(PARITY.CudaError):
+                PARITY.check_async_alloc(self._gpu(1, 1))
+        self.assertIn("cleanup failed after primary CudaError", err.getvalue())
+
+    def test_cleanup_helper_treats_skip_as_hard_failure(self):
+        try:
+            raise PARITY.Skip("capability absent")
+        except PARITY.Skip:
+            with self.assertRaises(RuntimeError) as caught:
+                PARITY._raise_cleanup_failure(["cuStreamDestroy_v2 rc=1"])
+        self.assertIn("cleanup failed", str(caught.exception))
+
+
+class NvmlMemoryAccounting(unittest.TestCase):
+    MIB = 1 << 20
+
+    def _nv(self, total, used, free, reserved, v1_free=None):
+        class MemoryNvml:
+            h = object()
+
+            def call(self, name, *args):
+                if name == "nvmlDeviceGetMemoryInfo":
+                    m = args[1]._obj
+                    m.total = total
+                    m.used = used
+                    m.free = free if v1_free is None else v1_free
+                    return 0
+                raise AssertionError(f"unexpected NVML call {name}")
+
+            def opt(self, name, *args):
+                if name == "nvmlDeviceGetMemoryInfo_v2":
+                    m = args[1]._obj
+                    m.total = total
+                    m.used = used
+                    m.free = free
+                    m.reserved = reserved
+                    return True
+                if name == "nvmlDeviceGetBAR1MemoryInfo":
+                    return False
+                return False
+
+        return MemoryNvml()
+
+    def test_v2_used_includes_reserved(self):
+        text = PARITY.check_nvml_memory(
+            self._nv(8192 * self.MIB, 256 * self.MIB, 7936 * self.MIB, 256 * self.MIB), {})
+        self.assertIn("v2(reserved=256MiB)", text)
+
+    def test_v2_used_plus_free_over_total_fails(self):
+        with self.assertRaises(RuntimeError):
+            PARITY.check_nvml_memory(
+                self._nv(8192 * self.MIB, 256 * self.MIB, 8000 * self.MIB, 0,
+                         v1_free=7936 * self.MIB), {})
+
+    def test_v2_reserved_greater_than_used_fails(self):
+        with self.assertRaises(RuntimeError):
+            PARITY.check_nvml_memory(
+                self._nv(8192 * self.MIB, 256 * self.MIB, 7936 * self.MIB, 257 * self.MIB), {})
 
 
 class PowerMutationRefusal(unittest.TestCase):
@@ -443,6 +562,13 @@ class PowerMutationRefusal(unittest.TestCase):
 
 
 class ProcViewTimeouts(unittest.TestCase):
+    def setUp(self):
+        self._supervised = PARITY.ACTIVE_EXTERNALLY_SUPERVISED
+        PARITY.ACTIVE_EXTERNALLY_SUPERVISED = True
+
+    def tearDown(self):
+        PARITY.ACTIVE_EXTERNALLY_SUPERVISED = self._supervised
+
     def _fake_run(self, umount_rc=1, umount_stderr="busy", populate=True):
         def run(cmd, **kwargs):
             if cmd[0] == "mount":
@@ -537,15 +663,107 @@ class ProcViewTimeouts(unittest.TestCase):
 
 class ChildInvocation(unittest.TestCase):
     def test_extra_args_carry_identity_and_only_fault_gets_xid31(self):
-        old = PARITY.ACTIVE_BDF, PARITY.ACTIVE_UUID, PARITY.ACTIVE_ALLOW_XID31
+        old = (PARITY.ACTIVE_BDF, PARITY.ACTIVE_UUID, PARITY.ACTIVE_ALLOW_XID31,
+               PARITY.ACTIVE_EXTERNALLY_SUPERVISED)
         try:
             PARITY.ACTIVE_BDF, PARITY.ACTIVE_UUID, PARITY.ACTIVE_ALLOW_XID31 = BDF, UUID, True
+            PARITY.ACTIVE_EXTERNALLY_SUPERVISED = True
             self.assertEqual(PARITY._child_extra_args(["vec-add"]),
-                             ["--bdf", BDF, "--uuid", UUID])
+                             ["--bdf", BDF, "--uuid", UUID, "--externally-supervised"])
             self.assertEqual(PARITY._child_extra_args(["rc-fault"]),
-                             ["--bdf", BDF, "--uuid", UUID, "--allow-xid31"])
+                             ["--bdf", BDF, "--uuid", UUID, "--externally-supervised",
+                              "--allow-xid31"])
         finally:
-            PARITY.ACTIVE_BDF, PARITY.ACTIVE_UUID, PARITY.ACTIVE_ALLOW_XID31 = old
+            (PARITY.ACTIVE_BDF, PARITY.ACTIVE_UUID, PARITY.ACTIVE_ALLOW_XID31,
+             PARITY.ACTIVE_EXTERNALLY_SUPERVISED) = old
+
+
+class ExternalSupervision(unittest.TestCase):
+    def test_main_rejects_without_ack_before_identity_or_library(self):
+        res = run_main(["--bdf", BDF, "--uuid", UUID], supervise=False)
+        self.assertEqual(res.rc, 2)
+        self.assertIn("--externally-supervised", res.err)
+        self.assertIn("required", res.err)
+        self.assertEqual(FakeGpu.instances, [])
+        self.assertEqual(FakeNvml.instances, [])
+        res.mocks["check_source_identity"].assert_not_called()
+        res.mocks["check_proc"].assert_not_called()
+
+    def test_main_ack_allows_mocked_identity(self):
+        res = run_main(["--bdf", BDF, "--uuid", UUID, "--phase", "identity"])
+        self.assertEqual(res.rc, 0, res.out)
+        self.assertEqual(len(FakeNvml.instances), 1)
+        self.assertIn("SUPERVISION:", res.err)
+        self.assertIn("best-effort", res.err)
+
+    def test_child_rejects_without_ack_before_gpu(self):
+        res = run_main(["--child", "vec-add", "--bdf", BDF, "--uuid", UUID],
+                       supervise=False)
+        self.assertEqual(res.rc, 2)
+        self.assertIn("--externally-supervised", res.err)
+        self.assertEqual(FakeGpu.instances, [])
+
+    def test_child_with_ack_reaches_mocked_child(self):
+        res = run_main(["--child", "vec-add", "--bdf", BDF, "--uuid", UUID],
+                       overrides={"vec_add_check": mock.Mock(return_value=None)})
+        self.assertEqual(res.rc, 0, res.out)
+        self.assertEqual(len(FakeGpu.instances), 1)
+        self.assertTrue(FakeGpu.instances[0].closed)
+
+
+class FaultChild(unittest.TestCase):
+    def _run(self, sync_rc, destroy_rc):
+        class FakeCu:
+            def raw(self, name, *args):
+                if name == "cuCtxSynchronize":
+                    return sync_rc
+                if name == "cuCtxDestroy_v2":
+                    return destroy_rc
+                raise AssertionError(f"unexpected CUDA call {name}")
+
+        class FakeGpu:
+            def __init__(self):
+                self.ctx = object()
+                self.cu = FakeCu()
+
+            def launch(self, *args, **kwargs):
+                return None
+
+        args = types.SimpleNamespace(mode="rc-fault", bdf=BDF, uuid=UUID)
+        out = io.StringIO()
+        with mock.patch.object(PARITY, "Gpu", return_value=FakeGpu()), \
+                mock.patch.object(PARITY, "vec_add_check"), \
+                contextlib.redirect_stdout(out):
+            try:
+                PARITY.child_main(args)
+                rc = 0
+            except SystemExit as exc:
+                rc = exc.code
+        return rc, out.getvalue()
+
+    def test_sync_700_clean_destroy_prints_marker(self):
+        rc, out = self._run(PARITY.CUDA_ERROR_ILLEGAL_ADDRESS, 0)
+        self.assertEqual(rc, 0)
+        self.assertIn("RC_FAULT_700", out)
+        self.assertIn("cuCtxDestroy_v2=0", out)
+
+    def test_sync_700_repeated_700_destroy_prints_marker(self):
+        rc, out = self._run(PARITY.CUDA_ERROR_ILLEGAL_ADDRESS,
+                            PARITY.CUDA_ERROR_ILLEGAL_ADDRESS)
+        self.assertEqual(rc, 0)
+        self.assertIn("RC_FAULT_700", out)
+        self.assertIn("cuCtxDestroy_v2=700", out)
+
+    def test_unrelated_destroy_status_rejects_before_marker(self):
+        rc, out = self._run(PARITY.CUDA_ERROR_ILLEGAL_ADDRESS, 201)
+        self.assertEqual(rc, 4)
+        self.assertNotIn("RC_FAULT_700", out)
+        self.assertIn("cuCtxDestroy_v2=201", out)
+
+    def test_non_700_sync_rejects_before_marker(self):
+        rc, out = self._run(1, 0)
+        self.assertEqual(rc, 3)
+        self.assertNotIn("RC_FAULT_700", out)
 
 
 class SourceIdentity(unittest.TestCase):
@@ -677,6 +895,13 @@ class CleanupAndSelection(unittest.TestCase):
 
 
 class ProcViewCorrections(unittest.TestCase):
+    def setUp(self):
+        self._supervised = PARITY.ACTIVE_EXTERNALLY_SUPERVISED
+        PARITY.ACTIVE_EXTERNALLY_SUPERVISED = True
+
+    def tearDown(self):
+        PARITY.ACTIVE_EXTERNALLY_SUPERVISED = self._supervised
+
     def test_target_information_not_version_selects_the_existing_view(self):
         required = os.path.join("driver", "nvidia", "gpus", BDF, "information")
         pv = PARITY.ProcView(required=required)
@@ -686,6 +911,86 @@ class ProcViewCorrections(unittest.TestCase):
                 self.assertEqual(pv.root, "/proc")
         exists.assert_called_once_with(os.path.join("/proc", required))
         run.assert_not_called()
+
+    def test_both_required_files_select_proc(self):
+        required = ("driver/nvidia/version", f"driver/nvidia/gpus/{PROC_BDF}/power")
+        pv = PARITY.ProcView(required=required)
+        with mock.patch.object(PARITY.os.path, "isfile", return_value=True) as exists, \
+                mock.patch.object(PARITY.subprocess, "run") as run:
+            with pv:
+                self.assertEqual(pv.root, "/proc")
+        self.assertEqual(exists.call_count, 2)
+        run.assert_not_called()
+
+    def _partial_view(self, isfile):
+        required = ("driver/nvidia/version", f"driver/nvidia/gpus/{PROC_BDF}/power")
+        tmp = tempfile.mkdtemp(prefix="procview-partial.")
+        try:
+            def populate(cmd, **kwargs):
+                if cmd[0] == "umount":
+                    root = pathlib.Path(cmd[1])
+                    if root.exists():
+                        for child in root.iterdir():
+                            if child.is_dir():
+                                shutil.rmtree(child, ignore_errors=True)
+                            else:
+                                child.unlink(missing_ok=True)
+                    return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+                if cmd[0] != "mount":
+                    return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+                root = pathlib.Path(cmd[4])
+                gpu = root / "driver" / "nvidia" / "gpus" / PROC_BDF
+                gpu.mkdir(parents=True, exist_ok=True)
+                (root / "driver" / "nvidia" / "version").write_text("NVRM version: test\n")
+                (gpu / "power").write_text("Runtime D3 status: disabled\n")
+                return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            pv = PARITY.ProcView(required=required)
+            with mock.patch.object(PARITY.os.path, "isfile", side_effect=isfile), \
+                    mock.patch.object(PARITY.tempfile, "mkdtemp", return_value=tmp), \
+                    mock.patch.object(PARITY.subprocess, "run", side_effect=populate):
+                with pv:
+                    self.assertEqual(pv.root, tmp)
+                    self.assertTrue((pathlib.Path(pv.root) / required[0]).exists())
+                    self.assertTrue((pathlib.Path(pv.root) / required[1]).exists())
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_version_only_partial_stub_uses_fresh_view(self):
+        self._partial_view(lambda path: str(path).endswith("/version"))
+
+    def test_power_only_partial_stub_uses_fresh_view(self):
+        self._partial_view(lambda path: str(path).endswith("/power"))
+
+    def test_fallback_mount_requires_external_supervision(self):
+        PARITY.ACTIVE_EXTERNALLY_SUPERVISED = False
+        try:
+            with mock.patch.object(PARITY.os.path, "isfile", return_value=False), \
+                    mock.patch.object(PARITY.tempfile, "mkdtemp") as mkdtemp:
+                with self.assertRaises(RuntimeError) as caught:
+                    with PARITY.ProcView():
+                        pass
+            self.assertIn("--externally-supervised", str(caught.exception))
+            mkdtemp.assert_not_called()
+        finally:
+            PARITY.ACTIVE_EXTERNALLY_SUPERVISED = True
+
+    def test_check_proc_requires_version_and_selected_power(self):
+        tmp = tempfile.mkdtemp(prefix="procview-check.")
+        try:
+            base = pathlib.Path(tmp, "driver", "nvidia")
+            gpu = base / "gpus" / PROC_BDF
+            gpu.mkdir(parents=True, exist_ok=True)
+            (base / "version").write_text("NVRM version: test\n")
+            (gpu / "power").write_text("Runtime D3 status: disabled\n")
+            with mock.patch.object(PARITY, "ProcView", return_value=contextlib.nullcontext(
+                    types.SimpleNamespace(root=tmp))) as pv:
+                text = PARITY.check_proc(None, {"busid": PROC_BDF})
+            pv.assert_called_once_with(required=(
+                "driver/nvidia/version", f"driver/nvidia/gpus/{PROC_BDF}/power"))
+            self.assertIn("Runtime D3 status=disabled", text)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
     def test_mount_timeout_followed_by_busy_directory_preserves_both_errors(self):
         pv = PARITY.ProcView()
