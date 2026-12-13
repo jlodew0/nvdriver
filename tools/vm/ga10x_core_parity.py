@@ -112,6 +112,7 @@ EXIT_FAIL = 1
 EXIT_INCOMPLETE = 2
 ACTIVE_BDF = None
 ACTIVE_UUID = None
+ACTIVE_BOARD_IDS = (None, None)
 ACTIVE_ALLOW_XID31 = False
 ACTIVE_EXTERNALLY_SUPERVISED = False
 
@@ -808,6 +809,11 @@ def check_vmm(g):
 
 def _child_extra_args(args):
     extra = ["--bdf", ACTIVE_BDF, "--uuid", ACTIVE_UUID]
+    device, subsystem = ACTIVE_BOARD_IDS
+    if device is not None:
+        extra.extend(["--expect-device", f"{device:04x}"])
+    if subsystem is not None:
+        extra.extend(["--expect-subsystem", f"{subsystem:04x}"])
     if ACTIVE_EXTERNALLY_SUPERVISED:
         extra.append("--externally-supervised")
     if args and args[0] == "rc-fault" and ACTIVE_ALLOW_XID31:
@@ -1460,10 +1466,8 @@ def child_main(args):
         # Validate both externally supplied buffers before opening a CUDA GPU.
         mh = ipc_handle_from_bytes(bytes.fromhex(args.mem_handle or ""))
         eh = ipc_handle_from_bytes(bytes.fromhex(args.evt_handle or ""))
-    if args.mode in ("vec-add", "rc-fault", "ipc"):
-        # Source identity must agree before libcuda is loaded.  The native UUID
-        # check inside Gpu remains as a second, post-load gate.
-        check_source_identity(args.bdf, args.uuid)
+    # Recheck the selected board before CUDA initialization or hwmon reads.
+    check_source_identity(args.bdf, args.uuid, args.expect_device, args.expect_subsystem)
     if args.mode == "vec-add":
         g = Gpu(args.bdf, args.uuid)
         vec_add_check(g, 16384)
@@ -1621,6 +1625,7 @@ def main():
         ap.error("--phase cannot be combined with --child: child mode is the "
                  "internal single-phase worker and takes no --phase")
 
+    global ACTIVE_BOARD_IDS
     global CHILD_TIMEOUT, ACTIVE_BDF, ACTIVE_UUID, ACTIVE_ALLOW_XID31, ACTIVE_EXTERNALLY_SUPERVISED
     CHILD_TIMEOUT = args.child_timeout
 
@@ -1642,6 +1647,7 @@ def main():
             ap.error("--expect-cc takes MAJOR.MINOR, e.g. 8.6")
     args.bdf, args.uuid, args.expect_cc = bdf, gpu_uuid, expect_cc
     ACTIVE_BDF, ACTIVE_UUID, ACTIVE_ALLOW_XID31 = bdf, gpu_uuid, args.allow_xid31
+    ACTIVE_BOARD_IDS = (args.expect_device, args.expect_subsystem)
     ACTIVE_EXTERNALLY_SUPERVISED = bool(args.externally_supervised)
     if not ACTIVE_EXTERNALLY_SUPERVISED:
         ap.error("--externally-supervised is required before any native library/init "

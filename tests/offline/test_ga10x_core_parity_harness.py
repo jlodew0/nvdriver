@@ -784,7 +784,8 @@ class FaultChild(unittest.TestCase):
             def launch(self, *args, **kwargs):
                 return None
 
-        args = types.SimpleNamespace(mode="rc-fault", bdf=BDF, uuid=UUID)
+        args = types.SimpleNamespace(mode="rc-fault", bdf=BDF, uuid=UUID,
+                                     expect_device=None, expect_subsystem=None)
         out = io.StringIO()
         with mock.patch.object(PARITY, "Gpu", return_value=FakeGpu()), \
                 mock.patch.object(PARITY, "vec_add_check"), \
@@ -824,7 +825,8 @@ class FaultChild(unittest.TestCase):
 
 class ChildSourceIdentityGate(unittest.TestCase):
     def _run(self, mode, **handles):
-        args = types.SimpleNamespace(mode=mode, bdf=BDF, uuid=UUID, **handles)
+        args = types.SimpleNamespace(mode=mode, bdf=BDF, uuid=UUID,
+                                     expect_device=None, expect_subsystem=None, **handles)
         with mock.patch.object(PARITY, "check_source_identity",
                                side_effect=RuntimeError("source identity mismatch")) as ident, \
                 mock.patch.object(PARITY, "Gpu") as gpu:
@@ -834,17 +836,17 @@ class ChildSourceIdentityGate(unittest.TestCase):
 
     def test_vec_add_rejects_identity_before_gpu(self):
         ident, gpu = self._run("vec-add")
-        ident.assert_called_once_with(BDF, UUID)
+        ident.assert_called_once_with(BDF, UUID, None, None)
         gpu.assert_not_called()
 
     def test_rc_fault_rejects_identity_before_gpu(self):
         ident, gpu = self._run("rc-fault")
-        ident.assert_called_once_with(BDF, UUID)
+        ident.assert_called_once_with(BDF, UUID, None, None)
         gpu.assert_not_called()
 
     def test_ipc_rejects_identity_before_gpu_after_handle_validation(self):
         ident, gpu = self._run("ipc", mem_handle="00" * 64, evt_handle="00" * 64)
-        ident.assert_called_once_with(BDF, UUID)
+        ident.assert_called_once_with(BDF, UUID, None, None)
         gpu.assert_not_called()
 
     def test_ipc_invalid_handles_fail_before_identity(self):
@@ -886,6 +888,47 @@ class SourceIdentity(unittest.TestCase):
 
     def tearDown(self):
         self.patches.stop()
+
+    def test_hwmon_child_checks_uuid_even_without_board_flags(self):
+        argv = ["--child", "hwmon", "--bdf", BDF, "--uuid", UUID]
+        hwmon = mock.Mock(return_value="ok")
+        overrides = {"check_source_identity": PARITY.check_source_identity,
+                     "check_hwmon": hwmon}
+        self.assertEqual(run_main(argv, overrides).rc, 0)
+        hwmon.assert_called_once()
+        self.files[os.path.join(self.proc, "information")] = (
+            "GPU UUID: GPU-00000000-0000-0000-0000-000000000000\n")
+        with self.assertRaisesRegex(RuntimeError, "driver UUID"):
+            run_main(argv, overrides)
+        hwmon.assert_called_once()
+
+    @mock.patch.object(PARITY, "ACTIVE_BOARD_IDS", (None, None))
+    def test_child_checks_board_ids_before_gpu_or_hwmon(self):
+        for mode in ("vec-add", "rc-fault", "ipc", "hwmon"):
+            for field in ("device", "subsystem"):
+                with self.subTest(mode=mode, field=field):
+                    argv = ["--child", mode, "--bdf", BDF, "--uuid", UUID,
+                            "--expect-" + field, "1234", "--allow-xid31"]
+                    if mode == "ipc":
+                        argv += ["--mem-handle", "00" * 64, "--evt-handle", "00" * 64]
+                    gpu, hwmon = mock.Mock(), mock.Mock()
+                    with self.assertRaisesRegex(RuntimeError, "sysfs " + field):
+                        run_main(argv, {"check_source_identity": PARITY.check_source_identity,
+                                        "Gpu": gpu, "check_hwmon": hwmon})
+                    gpu.assert_not_called()
+                    hwmon.assert_not_called()
+
+    def test_child_arguments_preserve_and_clear_board_ids(self):
+        argv = ["--bdf", BDF, "--uuid", UUID]
+        run_main(argv + ["--expect-device", "25b2", "--expect-subsystem", "0000"])
+        for mode in ("vec-add", "rc-fault", "ipc", "hwmon"):
+            extra = PARITY._child_extra_args([mode])
+            self.assertEqual(extra[extra.index("--expect-device") + 1], "25b2")
+            self.assertEqual(extra[extra.index("--expect-subsystem") + 1], "0000")
+        run_main(argv)
+        extra = PARITY._child_extra_args(["vec-add"])
+        self.assertNotIn("--expect-device", extra)
+        self.assertNotIn("--expect-subsystem", extra)
 
     def test_matching_sysfs_and_driver_uuid_pass(self):
         text = PARITY.check_source_identity(BDF, UUID, 0x25B2, 0x1879)
