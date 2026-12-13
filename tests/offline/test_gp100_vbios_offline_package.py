@@ -397,21 +397,29 @@ class SyntheticPackageTests(unittest.TestCase):
 
     def test_verify_rejects_completed_force_swap_of_equation_artifact(self):
         out = self._build(self.dir / "force-swap")
-        report, artifacts = self._package_inputs()
-        swapped = dict(artifacts)
-        data = bytearray(swapped["pmgr-26.bin"])
-        data[0x30] ^= 0x01
-        swapped["pmgr-26.bin"] = bytes(data)
-        real = package._validate_report_claims
+        other = self.dir / "other.rom"
+        data = bytearray(self.rom.read_bytes())
+        data[0x485] ^= 1  # First synthetic type-5 equation field.
+        other.write_bytes(data)
+        report, artifacts = package.build_records(
+            bytes(data), filename=str(other), include_policy=False, accept_unverified=True)
+        equation = out / "pmgr-26.bin"
+        self.assertNotEqual(equation.read_bytes(), artifacts[equation.name])
+        real = package._file_sha
 
-        def swap(report_doc):
-            real(report_doc)
-            package._install_package(out, swapped, report, True)
+        def swap_after_hash(path):
+            digest = real(path)
+            if path == equation:
+                package._install_package(out, artifacts, report, True)
+            return digest
 
         args = types.SimpleNamespace(out=str(out), vbios=str(self.rom))
-        with mock.patch.object(package, "_validate_report_claims", side_effect=swap):
-            with self.assertRaises(package.PackageError):
+        with mock.patch.object(package, "_file_sha", side_effect=swap_after_hash):
+            with self.assertRaisesRegex(package.PackageError, "package generation changed"):
                 package.cmd_verify(args)
+        self.assertEqual(equation.read_bytes(), artifacts[equation.name])
+        proc = run("verify", "--vbios", other, "--out", out)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_force_refuses_unowned_or_modified_members_without_changing_them(self):
         for change in ("missing-report", "malformed-report", "modified-member"):

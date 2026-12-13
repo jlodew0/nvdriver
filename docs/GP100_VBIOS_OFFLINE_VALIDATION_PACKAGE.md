@@ -240,7 +240,7 @@ lengths.
 | Record | Derived from the VBIOS |
 |---|---|
 | PMGR #5 (`0x2a`) | DCB I2C device type and address, derived index/count/mask, E32 header |
-| PMGR #6 (`0x26`) | BIT `'P'` `0x40` entry type and type-dependent bytes for types 3/5/6/7; type 3 is a retained header-only placeholder (type selector only). The original type-3 host fields and their wire serializer are unresolved, so that row is incomplete and not original-equivalent; BIT `'P'` `0x6c` device-0 maximum voltage |
+| PMGR #6 (`0x26`) | BIT `'P'` `0x40` entry type and type-dependent bytes for types 3/5/6/7; type 3 is a retained header-only placeholder (type selector only). The original type-3 host fields have no verified wire mapping, so that row is incomplete and not original-equivalent; BIT `'P'` `0x6c` device-0 maximum voltage |
 | PMGR #7 (`0x27`) | BIT `'P'` `0x28` sensor type and VBIOS bytes; DCB I2C device type for type 1; derived count/mask. Types 1/2 serialize; type 0 stays disabled and other nonzero types are refused before setting a presence bit. |
 | PMGR #8 (`0x28`) | BIT `'P'` `0x3c` bytes 1/6/10/14/15; derived count/mask, type-2 input indices and weights |
 | PMGR #9 (`0x29`, optional) | BIT `'P'` `0x2c` policy rows, `0x4c` relationships, `0x44` empty table; derived masks |
@@ -254,7 +254,7 @@ lengths.
 | PMGR #8 | `+0x0c`, `+0x12`, `+0x14` | Runtime Pmgr fields (`+0xdd9..+0xe04`). No P100 writer or capture; the builder emits unverified V100 reference values `2/100/1`, not proven P100 defaults. |
 | PMGR #7 | `+0x10`; `0x1000`; `0xa00007ef`; type-2 bytes | `108000` kHz is the V100 clock-domain-`0x17` reference; the format/ABI constants remain unresolved. |
 | PMGR #5 | `+0x8 = 0xc28` | Constant also occurs in unrelated RM code; PMGR consumer/source unresolved. |
-| PMGR #6 | type-1 mapping | Not established; the reference images contain equation types 5/5/3. Type 3 keeps only the earlier header-only placeholder output (type selector only); the original type-3 host fields and wire serializer are unresolved, so that row is incomplete and carries no original-equivalence claim. |
+| PMGR #6 | type-1 mapping | Not established; the reference images contain equation types 5/5/3. Type 3 keeps only the earlier header-only placeholder output (type selector only); the original type-3 host fields have no verified wire mapping, so that row is incomplete and carries no original-equivalence claim. |
 | PMGR #9 | policy values/relations | VBIOS structure is applied, but P100 runtime policy values were not captured. |
 | THERM `0x22`/`0x23` | scale, clamp, apply, min/max, extended device rows | Runtime Therm HAL values; zero-filled and not stock-equivalent. |
 | THERM `0x24` | entire class | No VBIOS table/header/field mapping; refused. |
