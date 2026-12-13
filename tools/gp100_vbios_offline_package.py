@@ -42,6 +42,7 @@ written by it. The only inputs are a VBIOS path chosen by the caller.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -60,7 +61,7 @@ import gp100_pmgr_payloads as pmgr
 import gp100_therm_payloads as therm
 
 SCHEMA = "gp100-vbios-offline-validation/v2"
-PACKAGE_VERSION = "2.0.0"
+PACKAGE_VERSION = "2.0.1"
 MAX_ROM_BYTES = 16 * 1024 * 1024
 
 SUPPORTED_VERSIONS = ("86.00.3A.00.03", "86.00.41.00.06", "86.00.4D.00.01")
@@ -72,7 +73,7 @@ _REFERENCE_RECORDS_P10016 = {
     "pmgr-2a.bin": "59988e309bfb6de833c516668d07a22bf6799a0f6e6de4b5bb5430b0593672a1",
     "pmgr-26.bin": "075896dd0662d3c9b564aafa83288617cb6a7bc7a4ff65e8d4e3609ecc9ad932",
     "pmgr-27.bin": "ba8feab9fbaa0288f713645d8e174bab77069f7bfb1dc6fcd3cbda92ecd3d1de",
-    "pmgr-28.bin": "a764dec0a73c1077077f583d258a202a02341983a680aef260c9d3d1d347b294",
+    "pmgr-28.bin": "4e75f657d3542994b67c598c0538206f4be60d4f27207059e5063dde308efa5d",
     "pmgr-29.bin": "9eac4879d832abb9712c1d4b834ff1302313c80a5e9fc84ab5f0b24796de75a7",
     "therm-22.bin": "eea4038ecc41bae791196d50718710ea50e208033f6875f68f5730185cd2dcff",
     "therm-23.bin": "210b164c70da65b2e25b0e77bab490a652741697853368750ab2d490a2288741",
@@ -542,7 +543,81 @@ def _validate_out(out: Path, force: bool) -> list[Path]:
         raise PackageError(
             "output directory contains entries that cannot be replaced "
             "safely: " + ", ".join(unsafe))
+    _validate_previous_package(out, entries)
     return entries
+
+
+def _read_build_report(path: Path) -> dict:
+    try:
+        report = json.loads(path.read_text(encoding="utf-8"),
+                            object_pairs_hook=_reject_duplicate_keys)
+    except PackageError:
+        raise
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise PackageError(f"cannot read report.json: {exc}") from exc
+    if not isinstance(report, dict):
+        raise PackageError("report.json root must be an object")
+    if report.get("schema") != SCHEMA:
+        raise PackageError(f"unsupported report schema: {report.get('schema')!r}")
+    _validate_report_claims(report)
+    return report
+
+
+def _validate_previous_package(out: Path, entries: list[Path]) -> None:
+    """Require a prior package report and matching bytes before --force.
+
+    Canonical stock-member filenames alone never authorize replacement. This
+    is an ownership/integrity marker for local outputs, not authentication.
+    """
+    if "report.json" not in {p.name for p in entries}:
+        raise PackageError(
+            "--force requires a prior package report; refusing to replace "
+            "unidentified members")
+    report = _read_build_report(out / "report.json")
+    options = report.get("options")
+    if not isinstance(options, dict) or type(options.get("include_policy")) is not bool:
+        raise PackageError("prior report has no valid policy selection")
+    expected = PACKAGE_ARTIFACT_NAMES - {"report.json"}
+    if not options["include_policy"]:
+        expected = expected - {"pmgr-29.bin"}
+    records = report["records"]
+    names = [r.get("artifact") for r in records]
+    if any(not isinstance(n, str) for n in names) or len(set(names)) != len(names):
+        raise PackageError("prior report has invalid or duplicate artifact names")
+    if set(names) != expected or {p.name for p in entries} != expected | {"report.json"}:
+        raise PackageError("prior report does not account for the existing package")
+    for record in records:
+        name = record["artifact"]
+        cid = int(name.removesuffix(".bin").rsplit("-", 1)[1], 16)
+        length = EXPECTED_LENGTHS[cid]
+        if type(record.get("length")) is not int or record["length"] != length:
+            raise PackageError(f"prior report has an invalid length for {name}")
+        try:
+            with (out / name).open("rb") as fh:
+                data = fh.read(length + 1)
+        except OSError as exc:
+            raise PackageError(f"cannot check prior artifact {name}: {exc}") from exc
+        if len(data) != length or _sha(data) != record["sha256"]:
+            raise PackageError(f"prior package artifact does not match its report: {name}")
+
+
+@contextmanager
+def _output_directory_lock(out: Path):
+    """Refuse overlapping cooperating writers; never steal a stale lock."""
+    canonical = Path(pmgr.canonical_path(out))
+    canonical.parent.mkdir(parents=True, exist_ok=True)
+    key = hashlib.sha256(os.fsencode(canonical)).hexdigest()
+    lock = canonical.parent / f".gp100-build-{key}.lock"
+    try:
+        lock.mkdir()
+    except FileExistsError as exc:
+        raise PackageError(
+            "another build holds this output-directory lock; after confirming "
+            f"no build is running, remove a stale lock manually: {lock}") from exc
+    try:
+        yield
+    finally:
+        lock.rmdir()
 
 
 def _rollback_install(out: Path, backup: Path | None,
@@ -581,6 +656,12 @@ def _rollback_install(out: Path, backup: Path | None,
 
 def _install_package(out: Path, artifacts: dict[str, bytes], report: dict,
                      force: bool) -> None:
+    with _output_directory_lock(out):
+        _install_package_locked(out, artifacts, report, force)
+
+
+def _install_package_locked(out: Path, artifacts: dict[str, bytes], report: dict,
+                            force: bool) -> None:
     """Stage a complete package, then install it with rollback on failure or
     cancellation. The move order is recorded on disk by the backup directory,
     not only in memory, so a KeyboardInterrupt after a rename is recoverable.
@@ -744,7 +825,9 @@ def _member_map(members_dir: Path, manifest_path: Path | None,
     try:
         doc = json.loads(manifest_path.read_text(encoding="utf-8"),
                          object_pairs_hook=_reject_duplicate_keys)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+    except PackageError:
+        raise
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise PackageError(f"cannot read members manifest: {exc}") from exc
     if not isinstance(doc, dict) or doc.get("schema") != MEMBER_MAP_SCHEMA:
         raise PackageError(f"members manifest schema must be {MEMBER_MAP_SCHEMA!r}")
@@ -802,38 +885,50 @@ def _read_member(spec: dict, expected_length: int) -> tuple[bytes | None, int | 
         return None, None, None
     if not path.is_file():
         raise PackageError(f"member path is not a regular file: {path}")
-    size = path.stat().st_size
     offset = spec.get("offset")
-    if offset is None:
-        start = 0
-        length = size
-    else:
-        start = offset
-        length = spec["length"]
-        if start > size or length > size - start:
-            raise PackageError(
-                f"member extraction past end of {path.name}: "
-                f"need {length:#x} bytes at {start:#x}, have {size:#x}")
-    retain = length == expected_length
     digest = hashlib.sha256()
-    data = bytearray() if retain else None
-    remaining = length
+    data: bytearray | None = bytearray()
     try:
         with path.open("rb") as fh:
-            fh.seek(start)
-            while remaining:
-                chunk = fh.read(min(remaining, 1024 * 1024))
-                if not chunk:
+            if offset is None:
+                # Whole-file mappings include bytes appended before/during the
+                # read. Do not turn a stale stat-sized prefix into an exact match.
+                length = 0
+                while True:
+                    chunk = fh.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    length += len(chunk)
+                    digest.update(chunk)
+                    if data is not None:
+                        if length > expected_length:
+                            data = None
+                        else:
+                            data.extend(chunk)
+            else:
+                length = spec["length"]
+                size = os.fstat(fh.fileno()).st_size
+                if offset > size or length > size - offset:
                     raise PackageError(
                         f"member extraction past end of {path.name}: "
-                        f"short read with {remaining:#x} bytes remaining")
-                digest.update(chunk)
-                if data is not None:
-                    data.extend(chunk)
-                remaining -= len(chunk)
+                        f"need {length:#x} bytes at {offset:#x}, have {size:#x}")
+                if length != expected_length:
+                    data = None
+                fh.seek(offset)
+                remaining = length
+                while remaining:
+                    chunk = fh.read(min(remaining, 1024 * 1024))
+                    if not chunk:
+                        raise PackageError(
+                            f"member extraction past end of {path.name}: "
+                            f"short read with {remaining:#x} bytes remaining")
+                    digest.update(chunk)
+                    if data is not None:
+                        data.extend(chunk)
+                    remaining -= len(chunk)
     except OSError as exc:
         raise PackageError(f"cannot read member {path.name}: {exc}") from exc
-    return (bytes(data) if data is not None else None), length, digest.hexdigest()
+    return (bytes(data) if data is not None and length == expected_length else None), length, digest.hexdigest()
 
 
 def _ranges(offsets: list[int]) -> list[dict]:
@@ -1221,16 +1316,7 @@ def cmd_verify(args) -> int:
     report_path = out / "report.json"
     if not report_path.is_file():
         raise PackageError(f"missing {report_path}")
-    try:
-        old = json.loads(report_path.read_text(encoding="utf-8"),
-                         object_pairs_hook=_reject_duplicate_keys)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
-        raise PackageError(f"cannot read report.json: {exc}") from exc
-    if not isinstance(old, dict):
-        raise PackageError("report.json root must be an object")
-    if old.get("schema") != SCHEMA:
-        raise PackageError(f"unsupported report schema: {old.get('schema')!r}")
-    _validate_report_claims(old)
+    old = _read_build_report(report_path)
     options = old.get("options")
     if not isinstance(options, dict):
         raise PackageError("report.json has no valid options block")

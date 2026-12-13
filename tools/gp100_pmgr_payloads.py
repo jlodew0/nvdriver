@@ -68,7 +68,6 @@ CONST = {
     "device_header_reference_0c": 2,
     "device_header_reference_12": 100,
     "device_header_reference_14": 1,
-    "device_slots": 8,
     "named_device_ff": 0xFF,
     "i2c_index_offset": 5,
     "sensor_named_ff": 0xFF,
@@ -102,7 +101,7 @@ PROVENANCE = {
         ("type 2", "VBIOS bytes 1/2/10/12 plus constants 0x1000, 0xa00007ef, 0xff [O]"),
     ],
     0x28: [
-        ("0x00..0x0c", "E32 header: class 0x28, slot count 8 [O], mask derived"),
+        ("0x00..0x0c", "E32 header: class 0x28, slot count = highest active index + 1 (zero if empty) [A], mask derived"),
         ("0x0c/0x12/0x14", "runtime Pmgr +0xdd9/+0xdda/+0xdde/+0xe00/+0xde0; V100 2/100/1 unverified"),
         ("0x18/0x1c", "device count/mask derived from BIT 'P' slot 0x3c"),
         ("0x20..0x24", "five named-device indices, unset 0xff [O]"),
@@ -111,7 +110,8 @@ PROVENANCE = {
     ],
     0x29: [
         ("0x00..0x0c", "E32 header: class 0x29, count 16 [O], mask derived from BIT 'P' slot 0x2c"),
-        ("0x0c/0x0d/0x0e", "header bytes from P[0x2c]"),
+        ("0x0c", "header byte from P[0x2c]"),
+        ("0x0d/0x0e", "constant 1 [O]"),
         ("0x10/0x12/0x15", "P[0x2c] header bytes +0x1e/+0x0a/+9"),
         ("0x11..0x23", "0xff named-policy array [O]"),
         ("0xa0 + 0x1e0*i", "policy record: type, VBIOS P[0x2c] bytes, min/rated/max limits"),
@@ -161,6 +161,7 @@ def protect_output_paths(out: Path, names: list[str], source: Path) -> None:
 
 def preflight_output_paths(out: Path, names: list[str]) -> None:
     """Refuse destinations that cannot be written as regular files."""
+    destinations: list[Path] = []
     for name in names:
         dest = out / name
         try:
@@ -170,6 +171,11 @@ def preflight_output_paths(out: Path, names: list[str]) -> None:
         except OSError as exc:
             raise PayloadError(
                 f"cannot inspect output destination {dest}: {exc}") from exc
+        for previous in destinations:
+            if same_path(dest, previous):
+                raise PayloadError(
+                    f"refusing aliased output destinations: {previous} and {dest}")
+        destinations.append(dest)
 
 
 def _table_layout(rom: bytes, table: int, min_header: int, min_stride: int,
@@ -274,7 +280,8 @@ class Vbios:
     def table(self, slot: int) -> int | None:
         if slot + 4 > self.p_len:
             return None
-        return self.remap(rd_u32(self.rom, self.p + slot))
+        pointer = rd_u32(self.rom, self.p + slot)
+        return self.remap(pointer) if pointer else None
 
     def dcb_i2c_devices(self) -> int:
         dcb = rd_u16(self.rom, self.image_base + 0x36)
@@ -505,7 +512,9 @@ def emit_power_devices(vb: Vbios, runtime_header: dict | None = None) -> bytes:
         out.u8(e + 0x31, rd_u8(vb.rom, v + 15))
         if ty == 0x02:
             out.u32(e + 0x20, CONST["device_sub_value"])
-    out.e32(0x28, CONST["device_slots"], mask, 0)
+    # 580.178.04 _nv017941rm serializes the maximum inserted index + 1;
+    # _nv018065rm maintains that maximum while setting the object's mask bit.
+    out.e32(0x28, mask.bit_length(), mask, 0)
     hdr = runtime_header or {
         "0x0c": CONST["device_header_reference_0c"],
         "0x12": CONST["device_header_reference_12"],

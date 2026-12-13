@@ -16,6 +16,21 @@ prebuilt standalone distribution.
 This is offline serializer evidence only. It is **not** a physical
 qualification and does **not** demonstrate thermal or power protection.
 
+## Source follow-up 2.0.1
+
+This source revision corrects the PMGR `0x28` E32 header count: it is the
+highest active device index plus one, or zero for an empty group. It is not a
+fixed eight. Original 580.178.04 insertion and header-serialization functions
+(`_nv018065rm` and `_nv017941rm`) establish this rule; bounded execution of
+the original header serializer with synthetic groups confirmed the boundary
+cases. The three reference ROMs have mask `0x00000cff`, requiring count 12.
+Only this count changes their PMGR `0x28` payload; its corrected hash appears
+below. This is static/emulated algorithm evidence, not a stock PMU capture.
+
+The previously published 2.0.0 archive and tag remain unchanged. Reproducible
+2.0.0 output did not establish stock equivalence. This document and the hashes
+below describe the corrected source, not a replacement of that archive.
+
 ## Relation to upstream issue #488
 
 Upstream issue #488 (https://github.com/nvdriver/nvdriver/issues/488) tracks
@@ -66,6 +81,18 @@ Add the optional PMGR #9 policy record:
 python tools/gp100_vbios_offline_package.py build \
   --vbios /path/to/p100.rom --out /tmp/gp100-package-policy --policy
 ```
+
+An existing nonempty output requires `--force` and a prior package report
+whose artifact selection, lengths and hashes match every existing artifact.
+Member files without that report are refused. Policy-to-default replacement
+uses the prior report to identify the optional artifact to remove. This is a
+local integrity/ownership check, not an authenticated signature.
+
+Cooperating builds targeting the same canonical output directory are refused
+while another build holds its sibling `.gp100-build-<digest>.lock` directory.
+The lock covers preflight, replacement and rollback. A terminated process can
+leave a stale lock: remove that lock manually only after confirming that no
+build using the output directory remains active. The tool never steals it.
 
 Recompute and compare an existing output directory, including its report
 claims, record hashes, provenance, limitations and deterministic layout:
@@ -143,7 +170,7 @@ comparisons against a captured stock payload.
 | `pmgr-2a.bin` | `0x18` | `0x2a` | 528 | `59988e309bfb6de833c516668d07a22bf6799a0f6e6de4b5bb5430b0593672a1` |
 | `pmgr-26.bin` | `0x18` | `0x26` | 1552 | `075896dd0662d3c9b564aafa83288617cb6a7bc7a4ff65e8d4e3609ecc9ad932` |
 | `pmgr-27.bin` | `0x18` | `0x27` | 32288 | `ba8feab9fbaa0288f713645d8e174bab77069f7bfb1dc6fcd3cbda92ecd3d1de` |
-| `pmgr-28.bin` | `0x18` | `0x28` | 12864 | `a764dec0a73c1077077f583d258a202a02341983a680aef260c9d3d1d347b294` |
+| `pmgr-28.bin` | `0x18` | `0x28` | 12864 | `4e75f657d3542994b67c598c0538206f4be60d4f27207059e5063dde308efa5d` |
 | `pmgr-29.bin` (optional) | `0x18` | `0x29` | 18112 | `9eac4879d832abb9712c1d4b834ff1302313c80a5e9fc84ab5f0b24796de75a7` |
 | `therm-22.bin` | `0x14` | `0x22` | 1040 | `eea4038ecc41bae791196d50718710ea50e208033f6875f68f5730185cd2dcff` |
 | `therm-23.bin` | `0x14` | `0x23` | 12288 | `210b164c70da65b2e25b0e77bab490a652741697853368750ab2d490a2288741` |
@@ -278,15 +305,16 @@ NV_RS_GP100_4D0001_VBIOS
 They assert the input SHA256, version, `support.status = reference-image` and
 every reference record hash. Without the variables, the reference tests skip.
 
-Current local evidence for this fix branch: the package suite is 71 tests.
-On Windows it is 66 pass and 5 skip with all three reference dumps; without
-reference dumps 60 pass and 11 skip. The existing PMGR+THERM suites are 33 tests
-total, 28 pass and 5 skip. Combined Windows runs: 94 pass and 10 skip out of 104
-tests with references, and 88 pass and 16 skip without them. On a CPU-only
-Linux host the envless combined run is 95 pass and 9 skip. Python 3.10 gives
-the same Windows counts. The original 29-test package suite remains part of
-the package suite and still passes with the reference dumps. Repository-only
-distribution-text checks remain separate.
+Test counts are revision- and platform-specific. Run the three suites below
+and retain their complete totals, including skips; optional local ROMs and
+platform capabilities affect which tests execute. The earlier released
+archive's counts do not describe this corrected source revision.
+
+```bash
+python -m unittest discover -s tests/offline -p 'test_gp100_pmgr_payloads.py'
+python -m unittest discover -s tests/offline -p 'test_gp100_therm_payloads.py'
+python -m unittest discover -s tests/offline -p 'test_gp100_vbios_offline_package.py'
+```
 
 The suite covers: build/verify, report tamper rejection, report/input path
 aliases and nonregular destinations, 4D/41/3A reference builds, cross-version
@@ -299,6 +327,13 @@ build/input and stale-artifact alias protection, mapped-container bounds,
 sensor-type and DCB/voltage/policy/THERM header refusals, THERM type-2 channel
 refusal, version-token and duplicate-marker checks, malformed JSON/UTF-8
 handling and standalone `selftest`.
+
+Additional regressions cover runtime-only differences remaining non-exact,
+sparse E32 masks through bit 31, absent zero table pointers, hardlinked output
+destinations, stale whole-file size observations, integer-limit JSON errors,
+prior-package integrity and overlapping build refusal. A whole-file member
+mapping compares the opened file through EOF; an explicit offset/length
+mapping compares only that declared bounded range.
 
 ## Limitations and non-claims
 

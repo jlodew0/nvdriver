@@ -126,6 +126,7 @@ class ThermPayloads(unittest.TestCase):
     def test_build_preflights_every_destination_before_writing(self):
         out = self._out()
         self.assertEqual(run(synthetic_vbios(), "build", out).returncode, 0)
+        (out / "therm-22.bin").write_bytes(b"sentinel: do not rewrite before refusal")
         before = {p.name: p.read_bytes() for p in out.glob("therm-*.bin")}
         (out / "manifest.json").unlink()
         (out / "manifest.json").mkdir()
@@ -142,6 +143,7 @@ class ThermPayloads(unittest.TestCase):
     def test_build_refuses_fifo_destination_before_writing(self):
         out = self._out()
         self.assertEqual(run(synthetic_vbios(), "build", out).returncode, 0)
+        (out / "therm-22.bin").write_bytes(b"sentinel: preserve before FIFO refusal")
         before = {p.name: p.read_bytes() for p in out.glob("therm-*.bin")}
         (out / "therm-23.bin").unlink()
         os.mkfifo(out / "therm-23.bin")
@@ -151,6 +153,22 @@ class ThermPayloads(unittest.TestCase):
         compare = {name: (out / name).read_bytes() for name in before
                    if name != "therm-23.bin"}
         self.assertEqual(compare, {k: v for k, v in before.items() if k != "therm-23.bin"})
+
+    def test_build_refuses_output_hardlink_aliases_before_writing(self):
+        for alias in ("therm-23.bin", "manifest.json"):
+            with self.subTest(alias=alias):
+                out = self._out()
+                first = out / "therm-22.bin"
+                first.write_bytes(b"keep aliased output bytes")
+                try:
+                    os.link(first, out / alias)
+                except OSError as exc:
+                    self.skipTest(f"hardlinks unavailable: {exc}")
+                before = {p.name: p.read_bytes() for p in out.iterdir()}
+                result = run(synthetic_vbios(), "build", out)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("aliased output destinations", result.stderr)
+                self.assertEqual({p.name: p.read_bytes() for p in out.iterdir()}, before)
 
     def test_refuses_non_gpu_first_device(self):
         rom = bytearray(synthetic_vbios())

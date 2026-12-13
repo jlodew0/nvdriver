@@ -9,6 +9,7 @@ run only when the existing local dumps are pointed at explicitly:
 
 No ROM, captured replay payload or credential is stored in the repository.
 """
+import hashlib
 import json
 import os
 import shutil
@@ -35,7 +36,7 @@ EXPECTED_RECORDS = {
     "pmgr-2a.bin": "59988e309bfb6de833c516668d07a22bf6799a0f6e6de4b5bb5430b0593672a1",
     "pmgr-26.bin": "075896dd0662d3c9b564aafa83288617cb6a7bc7a4ff65e8d4e3609ecc9ad932",
     "pmgr-27.bin": "ba8feab9fbaa0288f713645d8e174bab77069f7bfb1dc6fcd3cbda92ecd3d1de",
-    "pmgr-28.bin": "a764dec0a73c1077077f583d258a202a02341983a680aef260c9d3d1d347b294",
+    "pmgr-28.bin": "4e75f657d3542994b67c598c0538206f4be60d4f27207059e5063dde308efa5d",
     "pmgr-29.bin": "9eac4879d832abb9712c1d4b834ff1302313c80a5e9fc84ab5f0b24796de75a7",
     "therm-22.bin": "eea4038ecc41bae791196d50718710ea50e208033f6875f68f5730185cd2dcff",
     "therm-23.bin": "210b164c70da65b2e25b0e77bab490a652741697853368750ab2d490a2288741",
@@ -146,6 +147,31 @@ class SyntheticPackageTests(unittest.TestCase):
                 vb = package.pmgr.open_vbios(bytes(rom))
                 with self.assertRaises(package.pmgr.PayloadError):
                     emitter(vb)
+
+    def test_zero_policy_relation_pointer_is_missing_not_an_empty_table(self):
+        rom = bytearray(self.rom.read_bytes())
+        struct.pack_into("<I", rom, 0x340 + 0x44, 0)
+        vb = package.pmgr.open_vbios(bytes(rom))
+        self.assertIsNone(vb.table(0x44))
+        with self.assertRaises(package.pmgr.PayloadError):
+            package.pmgr.emit_power_policy(vb)
+        bad = self.dir / "zero-relation.rom"
+        bad.write_bytes(rom)
+        proc = run("build", "--vbios", bad, "--out", self.dir / "out",
+                   "--accept-unverified-image", "--policy")
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("empty policy relations", proc.stderr)
+        self.assertFalse((self.dir / "out").exists())
+
+    def test_nonzero_empty_relation_table_and_constant_policy_provenance(self):
+        vb = package.pmgr.open_vbios(self.rom.read_bytes())
+        self.assertIsNotNone(vb.table(0x44))
+        self.assertEqual(package.pmgr.emit_power_policy(vb)[0x0D:0x0F], b"\x01\x01")
+        report, _ = self._package_inputs(include_policy=True)
+        policy = next(r for r in report["records"] if r["artifact"] == "pmgr-29.bin")
+        provenance = {r["offset"]: r["source"] for r in policy["field_provenance"]}
+        self.assertIn("P[0x2c]", provenance["0x0c"])
+        self.assertEqual(provenance["0x0d/0x0e"], "constant 1 [O]")
 
 
     def test_therm_report_carries_full_channel_mask(self):
@@ -319,6 +345,65 @@ class SyntheticPackageTests(unittest.TestCase):
             self.rom.read_bytes(), filename=str(self.rom),
             include_policy=include_policy, accept_unverified=True)
         return report, artifacts
+
+    def test_concurrent_writer_is_refused_and_completed_package_verifies(self):
+        policy_report, policy_artifacts = self._package_inputs(include_policy=True)
+        default_report, default_artifacts = self._package_inputs()
+        real_write = package._write_report
+        for force in (False, True):
+            with self.subTest(force=force):
+                out = self.dir / f"concurrent-{force}"
+
+                def overlap(stage, report):
+                    with self.assertRaisesRegex(package.PackageError, "output-directory lock"):
+                        package._install_package(out, default_artifacts, default_report, force)
+                    real_write(stage, report)
+
+                with mock.patch.object(package, "_write_report", side_effect=overlap):
+                    package._install_package(out, policy_artifacts, policy_report, False)
+                proc = run("verify", "--vbios", self.rom, "--out", out)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(list(self.dir.glob(".gp100-*")), [])
+
+    def test_force_refuses_unowned_or_modified_members_without_changing_them(self):
+        for change in ("missing-report", "malformed-report", "modified-member"):
+            with self.subTest(change=change):
+                out = self._build(self.dir / change)
+                if change == "missing-report":
+                    (out / "report.json").unlink()
+                elif change == "malformed-report":
+                    (out / "report.json").write_text("{}")
+                else:
+                    (out / "pmgr-2a.bin").write_bytes(b"external stock member: preserve")
+                before = {p.name: p.read_bytes() for p in out.iterdir()}
+                proc = run("build", "--vbios", self.rom, "--out", out,
+                           "--accept-unverified-image", "--force")
+                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertEqual({p.name: p.read_bytes() for p in out.iterdir()}, before)
+        self.assertEqual(list(self.dir.glob(".gp100-*")), [])
+
+    def test_whole_member_read_observes_append_but_explicit_slice_stays_bounded(self):
+        member = self.dir / "growing.bin"
+        real_open = Path.open
+        for offset in (None, 0):
+            with self.subTest(offset=offset):
+                member.write_bytes(b"abcd")
+
+                def append_before_open(path, mode="r", *args, **kwargs):
+                    if path == member and mode == "rb":
+                        with real_open(path, "ab") as fh:
+                            fh.write(b"!")
+                    return real_open(path, mode, *args, **kwargs)
+
+                with mock.patch.object(Path, "open", new=append_before_open):
+                    data, length, digest = package._read_member({
+                        "path": member, "offset": offset,
+                        "length": 4 if offset is not None else None,
+                    }, 4)
+                expected = b"abcd!" if offset is None else b"abcd"
+                self.assertEqual(length, len(expected))
+                self.assertEqual(digest, hashlib.sha256(expected).hexdigest())
+                self.assertEqual(data, None if offset is None else expected)
 
     def test_install_cancel_after_replace_before_bookkeeping_recovers(self):
         out = self._build(self.dir / "out")
@@ -824,6 +909,23 @@ class SyntheticPackageTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 2)
         self.assertIn("cannot read report.json", proc.stderr)
         self.assertNotIn("Traceback", proc.stderr)
+
+    @unittest.skipUnless(hasattr(sys, "set_int_max_str_digits"), "requires JSON integer limit")
+    def test_json_integer_limit_errors_are_controlled_for_manifest_and_report(self):
+        out = self._build(self.dir / "json-limit")
+        invalid = '{"too_large":' + "1" * 700 + "}"
+        manifest = self.dir / "huge-integer.json"
+        manifest.write_text(invalid, encoding="utf-8")
+        (out / "report.json").write_text(invalid, encoding="utf-8")
+        with mock.patch.dict(os.environ, {"PYTHONINTMAXSTRDIGITS": "640"}):
+            procs = [
+                self._compare(out, "--members-manifest", manifest),
+                run("verify", "--vbios", self.rom, "--out", out),
+            ]
+        for proc in procs:
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            self.assertIn("cannot read", proc.stderr)
+            self.assertNotIn("Traceback", proc.stderr)
 
     def test_write_json_replaces_swapped_symlink_without_following(self):
         target = self.dir / "input.bin"

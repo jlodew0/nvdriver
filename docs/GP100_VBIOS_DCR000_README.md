@@ -9,6 +9,11 @@ It is intended for the upstream #488 discussion as **offline structural
 evidence only**. A matching member is not a physical qualification and does
 not prove thermal or power protection.
 
+The current source reports version 2.0.1. It corrects the PMGR `0x28` header
+count from a fixed eight to the highest active device index plus one (12 in
+the three reference ROMs). The earlier published 2.0.0 archive is unchanged;
+its hashes and output are not the corrected source's hashes and output.
+
 ## What is supported
 
 - P100 VBIOS versions `86.00.3A.00.03`, `86.00.41.00.06` and
@@ -57,6 +62,12 @@ python tools/gp100_vbios_offline_package.py build \
 
 `build` writes `pmgr-*.bin`, `therm-*.bin` and `report.json`. It refuses
 unknown versions, missing tables, malformed tables and truncated inputs.
+
+To replace a previous build, `--force` requires its intact `report.json` and
+matching artifacts. It refuses an unidentified member directory. Concurrent
+builds targeting the same output are refused; if a process is terminated,
+remove a leftover `.gp100-build-<digest>.lock` sibling directory only after
+confirming that no build is still using that output.
 
 ## Member input mapping
 

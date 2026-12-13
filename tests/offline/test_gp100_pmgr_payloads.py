@@ -144,6 +144,28 @@ class Gp100PmgrPayloadTests(unittest.TestCase):
             self.assertEqual((a / f"pmgr-{cls:02x}.bin").read_bytes(),
                              (b / f"pmgr-{cls:02x}.bin").read_bytes())
 
+    def test_device_header_count_covers_the_highest_active_index(self):
+        from tools import gp100_pmgr_payloads as payloads
+
+        # Sparse original-driver E32 groups count through the highest inserted
+        # index, rather than counting active bits or assuming eight slots.
+        for mask, expected in ((0, 0), (1, 1), (0x80, 8), (0x100, 9),
+                               (0xCFF, 12), (0x8000, 16), (0x80000000, 32)):
+            with self.subTest(mask=hex(mask)):
+                rom = bytearray(synthetic_vbios())
+                template = bytes(rom[0x404:0x414])
+                put32(rom, 0x340 + 0x3C, 0x600)
+                rom[0x800:0x804] = bytes([0x20, 4, 16, 32])
+                rom[0x804:0xA04] = bytes(32 * 16)
+                for index in range(32):
+                    if mask & (1 << index):
+                        at = 0x804 + index * 16
+                        rom[at:at + 16] = template
+                blob = payloads.emit_power_devices(payloads.open_vbios(bytes(rom)))
+                self.assertEqual(len(blob), 0x3240)
+                self.assertEqual(struct.unpack_from("<H", blob, 4)[0], expected)
+                self.assertEqual(struct.unpack_from("<I", blob, 8)[0], mask)
+
     def test_verify_identity_and_one_byte_difference(self):
         out = self.dir / "out"
         self.assertEqual(run("build", "--vbios", self.rom, "--out", out).returncode, 0)
@@ -257,6 +279,7 @@ class Gp100PmgrPayloadTests(unittest.TestCase):
         out = self.dir / "out"
         self.assertEqual(run("build", "--vbios", self.rom, "--out", out).returncode, 0)
         manifest = (out / "manifest.json").read_bytes()
+        (out / "pmgr-2a.bin").write_bytes(b"sentinel: do not rewrite before refusal")
         bins = {p.name: p.read_bytes() for p in out.glob("pmgr-*.bin")}
         (out / "manifest.json").unlink()
         (out / "manifest.json").mkdir()
@@ -272,6 +295,7 @@ class Gp100PmgrPayloadTests(unittest.TestCase):
     def test_build_refuses_fifo_destination_before_writing(self):
         out = self.dir / "out"
         self.assertEqual(run("build", "--vbios", self.rom, "--out", out).returncode, 0)
+        (out / "pmgr-2a.bin").write_bytes(b"sentinel: preserve before FIFO refusal")
         bins = {p.name: p.read_bytes() for p in out.glob("pmgr-*.bin")}
         (out / "pmgr-27.bin").unlink()
         os.mkfifo(out / "pmgr-27.bin")
@@ -281,6 +305,23 @@ class Gp100PmgrPayloadTests(unittest.TestCase):
         compare = {name: (out / name).read_bytes() for name in bins
                    if name != "pmgr-27.bin"}
         self.assertEqual(compare, {k: v for k, v in bins.items() if k != "pmgr-27.bin"})
+
+    def test_build_refuses_output_hardlink_aliases_before_writing(self):
+        for alias in ("pmgr-26.bin", "manifest.json"):
+            with self.subTest(alias=alias):
+                out = self.dir / alias
+                out.mkdir()
+                first = out / "pmgr-2a.bin"
+                first.write_bytes(b"keep aliased output bytes")
+                try:
+                    os.link(first, out / alias)
+                except OSError as exc:
+                    self.skipTest(f"hardlinks unavailable: {exc}")
+                before = {p.name: p.read_bytes() for p in out.iterdir()}
+                proc = run("build", "--vbios", self.rom, "--out", out)
+                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertIn("aliased output destinations", proc.stderr)
+                self.assertEqual({p.name: p.read_bytes() for p in out.iterdir()}, before)
 
     def test_refuses_short_equation_header(self):
         rom = bytearray(synthetic_vbios())
