@@ -262,6 +262,12 @@ struct pid *nv_rs_rmapi_current_tgid(bool retain)
     return retain ? get_pid(tgid) : tgid;
 }
 
+void nv_rs_rmapi_put_tgid(struct pid *tgid);
+void nv_rs_rmapi_put_tgid(struct pid *tgid)
+{
+    put_pid(tgid);
+}
+
 bool nv_rs_rmapi_tgid_alive(struct pid *tgid);
 bool nv_rs_rmapi_tgid_alive(struct pid *tgid)
 {
@@ -362,7 +368,7 @@ static void nv_rs_gpu_nice_schedule_if_active(bool has_tracked)
         return;
     spin_lock_irqsave(&nv_rs_gpu_nice_sched_lock, flags);
     if (!atomic_read(&nv_rs_gpu_nice_stopping))
-        schedule_delayed_work(&nv_rs_gpu_nice_work, msecs_to_jiffies(250));
+        queue_delayed_work(system_unbound_wq, &nv_rs_gpu_nice_work, msecs_to_jiffies(250));
     spin_unlock_irqrestore(&nv_rs_gpu_nice_sched_lock, flags);
 }
 
