@@ -330,7 +330,7 @@ def open_vbios(rom: bytes, image_base: int | None = None,
         raise PayloadError(f"image base {image_base:#x} outside ROM")
     if legacy_size is not None and legacy_size <= 0:
         raise PayloadError("legacy size must be positive")
-    if extended_start is not None and not 0 <= extended_start < len(rom):
+    if extended_start is not None and not 0 <= extended_start <= len(rom):
         raise PayloadError(f"extended start {extended_start:#x} outside ROM")
     if image_base is None:
         base, detected = find_pci_image(rom, bit)

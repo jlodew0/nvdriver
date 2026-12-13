@@ -267,6 +267,28 @@ class Gp100PmgrPayloadTests(unittest.TestCase):
                    "--legacy-size", "0x1000", "--extended-start", "0x1200")
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
+    def test_explicit_eof_layout_matches_automatic_detection(self):
+        import tools.gp100_pmgr_payloads as P
+        rom = synthetic_vbios()[:0x1200]
+        auto = P.open_vbios(rom)
+        explicit = P.open_vbios(rom, auto.image_base, auto.legacy_size,
+                                auto.extended_start)
+        self.assertEqual(auto.extended_start, len(rom))
+        self.assertEqual(
+            (explicit.image_base, explicit.legacy_size, explicit.extended_start),
+            (auto.image_base, auto.legacy_size, auto.extended_start))
+        auto_blobs = P.build(auto)
+        explicit_blobs = P.build(explicit)
+        self.assertEqual(len(auto_blobs), 4)
+        self.assertEqual(auto_blobs, explicit_blobs)
+
+    def test_explicit_extended_start_beyond_eof_is_refused(self):
+        import tools.gp100_pmgr_payloads as P
+        rom = synthetic_vbios()[:0x1200]
+        auto = P.open_vbios(rom)
+        with self.assertRaises(P.PayloadError):
+            P.open_vbios(rom, auto.image_base, auto.legacy_size, len(rom) + 1)
+
     def test_build_refuses_symlink_destinations_before_writing(self):
         for name, dangling in (("pmgr-2a.bin", False),
                                ("manifest.json", False),
