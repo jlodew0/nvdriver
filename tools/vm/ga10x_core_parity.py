@@ -58,8 +58,9 @@ Safety contract:
     an uninterruptible D-state child can outlive the deadline.  Native library
     calls have no per-child deadline.  --externally-supervised is a required
     caller attestation that an independent external watchdog was arranged; it
-    is not proof that one exists, and the harness only provides host-responsive
-    containment.
+    is not proof that one exists. Any outer containment depends on the
+    independent supervisor and a responsive host; the harness cannot guarantee
+    return.
 """
 import argparse
 import array
@@ -1635,7 +1636,8 @@ def main():
                  "independent external watchdog. Deadlines are best-effort and do "
                  "not guarantee return from an uninterruptible D-state child.")
     print("SUPERVISION: external watchdog attested by caller; deadlines are "
-          "best-effort host-responsive containment only, not a hard bounded return",
+          "best-effort. Outer containment depends on the independent supervisor "
+          "and a responsive host; the harness cannot guarantee return.",
           file=sys.stderr, flush=True)
 
     if args.mode:
