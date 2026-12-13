@@ -11,6 +11,8 @@ and checks, against whichever driver owns the GPU:
   cuda_*      vec_add + FP64/INT32 + warp shuffle, pinned memory + multi-stream +
               events, stream-ordered alloc, managed memory + advise + prefetch,
               CUDA graph capture/replay/update, VMM, cross-process IPC (memory + event)
+  traits      CUDA SM count and compute capability; asserted when --expect-sm /
+              --expect-cc are given (RTX A400: 6 SMs, 8.6)
   rc_*        Xid-31 style illegal-address kernel in a child (cuCtxSynchronize must
               return 700), then fresh-process and surviving-parent compute
   hwmon_*     /sys/class/hwmon/hwmon*(name == nvdriver) channels
@@ -405,6 +407,9 @@ class Gpu:
         c.call("cuDeviceGetAttribute", ctypes.byref(mj), 75, self.dev)
         c.call("cuDeviceGetAttribute", ctypes.byref(mn), 76, self.dev)
         self.sm = (mj.value, mn.value)
+        count = ctypes.c_int()
+        c.call("cuDeviceGetAttribute", ctypes.byref(count), 16, self.dev)
+        self.sm_count = count.value
         nb = ctypes.create_string_buffer(256)
         c.call("cuDeviceGetName", nb, 256, self.dev)
         self.name = nb.value.decode()
@@ -1052,6 +1057,21 @@ def find_hwmon():
         except OSError:
             pass
     return None
+
+
+def check_device_traits(g, st):
+    """Report the SM count and compute capability, and assert them when a board
+    expectation is supplied (e.g. `--expect-sm 6 --expect-cc 8.6` for an A400)."""
+    got = f"{g.name} sm_{g.sm[0]}{g.sm[1]} sms={g.sm_count}"
+    want_sm = st.get("expect_sm")
+    want_cc = st.get("expect_cc")
+    if want_sm is not None and g.sm_count != want_sm:
+        raise RuntimeError(f"SM count {g.sm_count} != expected {want_sm}")
+    if want_cc is not None and g.sm != want_cc:
+        raise RuntimeError(f"compute capability {g.sm[0]}.{g.sm[1]} != expected {want_cc[0]}.{want_cc[1]}")
+    if want_sm is None and want_cc is None:
+        return got + " (no expectation set)"
+    return got + " matches the expectation"
 
 
 def check_hwmon(nv, st):
