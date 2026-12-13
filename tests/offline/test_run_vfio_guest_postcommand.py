@@ -38,7 +38,7 @@ UNLOAD_BLOCK = "\n".join((
 ))
 
 PRELUDE = """\
-LOG=/dev/null
+LOG=${VFIO_POST_LOG:?VFIO_POST_LOG must name the command log}
 rmmod() { printf '%s\\n' "RMMOD $*" >> "$LOG"; return 0; }
 dmesg() { printf '%s\\n' "DMESG $*" >> "$LOG"; }
 sync() { :; }
@@ -60,24 +60,32 @@ class GeneratedPostCommand(unittest.TestCase):
     def _run(self, rc, timeout):
         tmp = tempfile.mkdtemp(prefix="vfio-post.")
         self.addCleanup(shutil.rmtree, tmp, True)
-        log = os.path.join(tmp, "commands.log")
+        # A directory name with spaces proves the log path reaches the shell
+        # through the environment, not through unquoted source injection.
+        log_dir = os.path.join(tmp, "log dir with spaces")
+        os.mkdir(log_dir)
+        log = os.path.join(log_dir, "commands.log")
         script = os.path.join(tmp, "post.sh")
         body = ("#!/bin/sh\n" + PRELUDE + f"RC={rc}\n"
                 + VFIO.build_post_command_block(UNLOAD_BLOCK))
-        body = body.replace("LOG=/dev/null", "LOG=" + log)
         with open(script, "w", encoding="utf-8", newline="\n") as f:
             f.write(body)
         os.chmod(script, 0o755)
+        env = dict(os.environ, VFIO_POST_LOG=log)
         proc = subprocess.Popen(["sh", script], stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True,
-                                start_new_session=True)
+                                start_new_session=True, env=env)
         try:
             out, err = proc.communicate(timeout=timeout)
             finished = True
         except subprocess.TimeoutExpired:
-            os.killpg(proc.pid, signal.SIGKILL)
-            proc.communicate()
-            out, err = "", ""
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            # The killed group may already have written the deferral marker.
+            # Keep it: communicate() drains the pipes before returning.
+            out, err = proc.communicate(timeout=10)
             finished = False
         commands = ""
         if os.path.exists(log):
@@ -87,7 +95,7 @@ class GeneratedPostCommand(unittest.TestCase):
                                      commands=commands, stdout=out, stderr=err)
 
     def test_nonzero_rc_defers_every_teardown_step(self):
-        res = self._run(7, timeout=2.0)
+        res = self._run(7, timeout=5.0)
         self.assertFalse(res.finished, "guest must idle until the external deadline")
         self.assertIn(f"{VFIO.TEARDOWN_DEFERRED_MARKER} rc=7", res.stdout)
         self.assertNotIn("UNBIND", res.commands)
