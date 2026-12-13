@@ -1617,6 +1617,9 @@ def main():
     ap.add_argument("--mem-handle", help=argparse.SUPPRESS)
     ap.add_argument("--evt-handle", help=argparse.SUPPRESS)
     args = ap.parse_args()
+    if args.phase is not None and args.mode:
+        ap.error("--phase cannot be combined with --child: child mode is the "
+                 "internal single-phase worker and takes no --phase")
 
     global CHILD_TIMEOUT, ACTIVE_BDF, ACTIVE_UUID, ACTIVE_ALLOW_XID31, ACTIVE_EXTERNALLY_SUPERVISED
     CHILD_TIMEOUT = args.child_timeout

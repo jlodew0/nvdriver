@@ -735,6 +735,22 @@ class ExternalSupervision(unittest.TestCase):
         self.assertIn("SUPERVISION:", res.err)
         self.assertIn("best-effort", res.err)
 
+    def test_explicit_phase_cannot_enter_child_dispatch(self):
+        for mode in ("vec-add", "hwmon", "rc-fault", "ipc"):
+            for phase in ("identity", "cuda"):
+                for options in (["--phase", phase, "--child", mode],
+                                ["--child", mode, "--phase", phase]):
+                    with self.subTest(options=options):
+                        child = mock.Mock()
+                        argv = ["--bdf", BDF, "--uuid", UUID, "--allow-xid31"] + options
+                        res = run_main(argv, {"child_main": child})
+                        self.assertEqual(res.rc, 2, res.err)
+                        self.assertIn("--phase cannot be combined with --child", res.err)
+                        child.assert_not_called()
+                        res.mocks["check_source_identity"].assert_not_called()
+                        self.assertEqual(FakeNvml.instances, [])
+                        self.assertEqual(FakeGpu.instances, [])
+
     def test_child_rejects_without_ack_before_gpu(self):
         res = run_main(["--child", "vec-add", "--bdf", BDF, "--uuid", UUID],
                        supervise=False)
