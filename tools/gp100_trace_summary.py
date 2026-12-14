@@ -41,12 +41,16 @@ def commands(lines, bar0, bar3, surface=0x8000):
             raise ValueError("trace loss")
         if op in ("VERSION", "PCIDEV", "MAP", "UNMAP", "MARK", "R"):
             continue
-        if op not in ("W", "U") or len(fields) < 6:
+        if op not in ("W", "U", "UNKNOWN") or len(fields) < 6:
             raise ValueError("malformed or unsupported event")
-        address = int(fields[4], 16)
-        if op == "U":
+        address = int(fields[3 if op == "UNKNOWN" else 4], 16)
+        if op != "W":
             # The unknown instruction's access length is not reliable.
-            if first <= address < end or address - bar0 in HEADS:
+            if (
+                first <= address < end
+                or address - bar0 in HEADS
+                or address == bar0 + 0x10A100
+            ):
                 raise ValueError("unknown queue access")
             continue
         width = int(fields[1])
@@ -75,6 +79,12 @@ def commands(lines, bar0, bar3, surface=0x8000):
         if not any(seen):
             continue
         raw = data[i : i + ELEMENT]
+        # An unrelated unit can use a shorter command format. Never
+        # consult old slot bytes to decide whether it can be skipped.
+        if not all(seen[:RPC]):
+            raise ValueError("incomplete transport header")
+        if raw[8] not in {unit for unit, _ in TARGETS}:
+            continue
         if not all(seen[:BODY]):
             raise ValueError("incomplete command header")
         unit, fn = raw[RPC + 1 : RPC + 3]

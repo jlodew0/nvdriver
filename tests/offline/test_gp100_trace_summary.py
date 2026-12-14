@@ -57,6 +57,22 @@ class Decode(unittest.TestCase):
             with self.assertRaises(ValueError):
                 trace.summary(sample() + [event], BAR0, BAR3)
 
+    def test_native_unknown(self):
+        benign = "UNKNOWN 0.000010 3 0x10000080 00,00,00 0x0 0"
+        self.assertEqual(trace.summary([benign] + sample(), BAR0, BAR3)[24]["count"], 1)
+        with self.assertRaises(ValueError):
+            trace.summary(
+                [benign.replace("0x10000080", "0x20008200")] + sample(), BAR0, BAR3
+            )
+
+    def test_short_unrelated_unit(self):
+        other = sample(unit=10, slot=0)
+        short = other[:5] + other[-1:]
+        self.assertEqual(trace.summary(short + sample(), BAR0, BAR3)[24]["count"], 1)
+        target = sample()
+        with self.assertRaises(ValueError):
+            trace.summary(target[:5] + target[-1:], BAR0, BAR3)
+
     def test_bad_header(self):
         with self.assertRaises(ValueError):
             trace.summary(sample(n=8), BAR0, BAR3)
