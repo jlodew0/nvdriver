@@ -47,9 +47,15 @@ class Decode(unittest.TestCase):
         self.assertIsNone(trace.summary(sample() * 2, BAR0, BAR3)[24]["sha256"])
         self.assertEqual(trace.summary([], BAR0, BAR3)[24]["count"], 0)
 
+    def test_metadata(self):
+        lines = ["LSPCI 00:01.0 Device", "MARK 0.1 No lost events"]
+        self.assertEqual(trace.summary(lines + sample(), BAR0, BAR3)[24]["count"], 1)
+
     def test_loss(self):
         for event in (
             "MARK 0.000000 Lost 1 events.",
+            "MARK 0.02 Overrun",
+            "UNSUPPORTED 0.1",
             "U 0 1 1 0x2000fa00 0",
             "W 4",
             write(BAR0 + 0x10A4A0, 16),

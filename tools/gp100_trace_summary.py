@@ -9,6 +9,7 @@ import argparse
 import collections
 import hashlib
 import json
+import re
 import sys
 
 HEADS = {0x10A4A0: 0x200, 0x10A4A4: 0x8200}
@@ -37,9 +38,13 @@ def commands(lines, bar0, bar3, surface=0x8000):
         if not fields:
             continue
         op = fields[0]
-        if "lost" in line.lower() or "overrun" in line.lower():
+        if op == "MARK" and re.fullmatch(
+            r"(?:lost\s+\d+\s+events?\.?|overrun\b.*)",
+            " ".join(fields[2:]),
+            re.IGNORECASE,
+        ):
             raise ValueError("trace loss")
-        if op in ("VERSION", "PCIDEV", "MAP", "UNMAP", "MARK", "R"):
+        if op in ("VERSION", "LSPCI", "PCIDEV", "MAP", "UNMAP", "MARK", "R"):
             continue
         if op not in ("W", "U", "UNKNOWN") or len(fields) < 6:
             raise ValueError("malformed or unsupported event")
